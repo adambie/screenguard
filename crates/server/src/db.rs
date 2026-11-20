@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub type DbPool = sqlx::AnyPool;
 
-const CURRENT_VERSION: i32 = 17;
+const CURRENT_VERSION: i32 = 18;
 
 // ── open / schema ─────────────────────────────────────────────────────────────
 
@@ -152,11 +152,20 @@ async fn create_tables(pool: &DbPool) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_adjustments_profile  ON time_adjustments(profile_id, target_date)",
         "CREATE INDEX IF NOT EXISTS idx_blocked_domains_profile ON blocked_domains(profile_id)",
     ];
-    for stmt in stmts.iter().chain(APP_USAGE_DDL.iter()) {
+    for stmt in stmts.iter().chain(APP_USAGE_DDL.iter()).chain(std::iter::once(&PARENT_LOCK_DDL)) {
         sqlx::query(stmt).execute(pool).await?;
     }
     Ok(())
 }
+
+/// A parent's lock on a profile (#28), independent of time: at most one per
+/// profile. `lock_until` NULL = until a parent unlocks. Created by `create_tables`
+/// on fresh installs and by migration v18 on upgrades.
+const PARENT_LOCK_DDL: &str = "CREATE TABLE IF NOT EXISTS parent_locks (
+    profile_id TEXT NOT NULL PRIMARY KEY REFERENCES user_profiles(id) ON DELETE CASCADE,
+    lock_until INTEGER,
+    locked_at  INTEGER NOT NULL
+)";
 
 /// Per-app usage tables (#27): created by `create_tables` on fresh installs and
 /// by migration v10 on upgrades.
@@ -285,6 +294,7 @@ async fn run_migrations(pool: &DbPool, is_sqlite: bool) -> Result<()> {
     if v < 15 { apply_v15(pool).await?; v = 15; set_schema_version(pool, v).await?; }
     if v < 16 { apply_v16(pool).await?; v = 16; set_schema_version(pool, v).await?; }
     if v < 17 { apply_v17(pool).await?; v = 17; set_schema_version(pool, v).await?; }
+    if v < 18 { apply_v18(pool).await?; v = 18; set_schema_version(pool, v).await?; }
 
     Ok(())
 }
@@ -584,6 +594,13 @@ pub(crate) async fn apply_v16(pool: &DbPool) -> Result<()> {
 pub(crate) async fn apply_v17(pool: &DbPool) -> Result<()> {
     crate::app_approvals::move_into_blocked(pool).await?;
     tracing::info!("DB migration v17 applied (Blocked app group)");
+    Ok(())
+}
+
+/// v18: parent locks (#28) — lock / unlock a profile without touching its time.
+pub(crate) async fn apply_v18(pool: &DbPool) -> Result<()> {
+    sqlx::query(PARENT_LOCK_DDL).execute(pool).await?;
+    tracing::info!("DB migration v18 applied (parent locks)");
     Ok(())
 }
 
@@ -1525,6 +1542,47 @@ pub async fn latest_adjustment_reason_for_date(
     .fetch_optional(pool)
     .await?;
     Ok(reason.flatten())
+}
+
+// ── parent locks (#28) ────────────────────────────────────────────────────────
+
+/// Lock a profile: `until` = unix seconds it ends by itself, `None` = until
+/// unlocked. Replaces any lock already in place.
+pub async fn set_parent_lock(pool: &DbPool, profile_id: Uuid, until: Option<i64>) -> Result<()> {
+    let now = Utc::now().timestamp();
+    sqlx::query("DELETE FROM parent_locks WHERE profile_id = $1")
+        .bind(profile_id.to_string())
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO parent_locks (profile_id, lock_until, locked_at) VALUES ($1, $2, $3)")
+        .bind(profile_id.to_string())
+        .bind(until)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Lift a profile's lock. `true` if there was one.
+pub async fn clear_parent_lock(pool: &DbPool, profile_id: Uuid) -> Result<bool> {
+    let n = sqlx::query("DELETE FROM parent_locks WHERE profile_id = $1")
+        .bind(profile_id.to_string())
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(n > 0)
+}
+
+/// The profile's lock if it is in force at `now` (an expired "for today" lock
+/// counts as none; it is simply left in the table until replaced or lifted).
+pub async fn active_parent_lock(pool: &DbPool, profile_id: Uuid, now: i64) -> Result<Option<common::models::ParentLock>> {
+    let row: Option<(Option<i64>,)> = sqlx::query_as("SELECT lock_until FROM parent_locks WHERE profile_id = $1")
+        .bind(profile_id.to_string())
+        .fetch_optional(pool)
+        .await?;
+    Ok(row
+        .map(|(until,)| common::models::ParentLock { until })
+        .filter(|l| l.active_at(now)))
 }
 
 pub async fn sum_adjustments_for_date(
@@ -2504,7 +2562,7 @@ mod tests {
         assert_eq!(get_agent_by_id(&pool, id).await.unwrap().unwrap().app_usage_available, Some(true));
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_usage").fetch_one(&pool).await.unwrap();
         assert_eq!(n, 0);
-        assert_eq!(get_schema_version(&pool, true).await.unwrap(), 17);
+        assert_eq!(get_schema_version(&pool, true).await.unwrap(), CURRENT_VERSION);
     }
 
     #[tokio::test]

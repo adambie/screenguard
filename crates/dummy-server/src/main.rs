@@ -319,6 +319,7 @@ async fn send_config_push(
             blocked_domains: Vec::new(),
             app_groups: Vec::new(),
             app_approval: None,
+            parent_lock: None,
         })
         .collect();
 

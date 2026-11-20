@@ -10,6 +10,19 @@ pub fn notif_lock_title(lang: &str) -> &'static str {
     }
 }
 
+/// Title of the courtesy notification before a parent's lock (#28) — it is not
+/// about time running out.
+pub fn notif_parent_lock_title(lang: &str) -> &'static str {
+    match lang {
+        "es" => "Bloqueado por un padre o una madre",
+        "fr" => "Verrouillé par un parent",
+        "de" => "Von einem Elternteil gesperrt",
+        "pt" => "Bloqueado por um encarregado",
+        "pl" => "Zablokowane przez rodzica",
+        _    => "Locked by a parent",
+    }
+}
+
 pub fn notif_lock_body(lang: &str) -> &'static str {
     match lang {
         "es" => "La pantalla se bloqueará en 4 segundos.",

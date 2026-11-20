@@ -39,6 +39,13 @@ impl Db {
         let _ = self.conn.execute_batch(
             "ALTER TABLE cached_enforcement ADD COLUMN preserve_tasks_on_lock INTEGER NOT NULL DEFAULT 0",
         );
+        // A parent's lock (#28): locked flag + optional end (unix seconds).
+        let _ = self.conn.execute_batch(
+            "ALTER TABLE cached_enforcement ADD COLUMN parent_locked INTEGER NOT NULL DEFAULT 0",
+        );
+        let _ = self.conn.execute_batch(
+            "ALTER TABLE cached_enforcement ADD COLUMN parent_lock_until INTEGER",
+        );
         // Experimental cloud mode: records which cloud account (email) this
         // pairing is bound to. NULL for self-hosted / local-network pairings.
         let _ = self.conn.execute_batch(
@@ -414,8 +421,9 @@ impl Db {
 
             tx.execute(
                 "INSERT OR REPLACE INTO cached_enforcement
-                 (local_uid, lockout_grace_minutes, warning_thresholds, language, preserve_tasks_on_lock)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (local_uid, lockout_grace_minutes, warning_thresholds, language, preserve_tasks_on_lock,
+                  parent_locked, parent_lock_until)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     u.local_uid,
                     u.lockout_grace_minutes,
@@ -426,6 +434,8 @@ impl Db {
                         .join(","),
                     &u.language,
                     u.preserve_tasks_on_lock,
+                    u.parent_lock.is_some(),
+                    u.parent_lock.and_then(|l| l.until),
                 ],
             )?;
 
@@ -882,6 +892,16 @@ pub struct CachedEnforcement {
     pub warning_thresholds: Vec<u32>,
     pub language: String,
     pub preserve_tasks_on_lock: bool,
+    /// A parent's lock (#28), as last received from the server.
+    pub parent_lock: Option<common::models::ParentLock>,
+}
+
+impl CachedEnforcement {
+    /// Whether a parent's lock is in force right now (a "for today" lock ends by
+    /// itself at its `until`, also while offline).
+    pub fn parent_locked_now(&self) -> bool {
+        self.parent_lock.is_some_and(|l| l.active_at(chrono::Utc::now().timestamp()))
+    }
 }
 
 impl Default for CachedEnforcement {
@@ -891,6 +911,7 @@ impl Default for CachedEnforcement {
             warning_thresholds: vec![15, 5, 1],
             language: "en".to_string(),
             preserve_tasks_on_lock: false,
+            parent_lock: None,
         }
     }
 }
@@ -937,11 +958,13 @@ impl Db {
     }
 
     pub fn get_cached_enforcement(&self, uid: u32) -> Result<CachedEnforcement> {
-        let (grace, thresholds_str, language, preserve_tasks): (u32, String, String, bool) = self.conn.query_row(
-            "SELECT lockout_grace_minutes, warning_thresholds, language, preserve_tasks_on_lock FROM cached_enforcement WHERE local_uid = ?1",
+        let (grace, thresholds_str, language, preserve_tasks, parent_locked, parent_until): (u32, String, String, bool, bool, Option<i64>) = self.conn.query_row(
+            "SELECT lockout_grace_minutes, warning_thresholds, language, preserve_tasks_on_lock,
+                    parent_locked, parent_lock_until
+             FROM cached_enforcement WHERE local_uid = ?1",
             params![uid],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).unwrap_or((5, "15,5,1".to_string(), "en".to_string(), false));
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).unwrap_or((5, "15,5,1".to_string(), "en".to_string(), false, false, None));
 
         let thresholds = thresholds_str
             .split(',')
@@ -953,6 +976,7 @@ impl Db {
             warning_thresholds: thresholds,
             language,
             preserve_tasks_on_lock: preserve_tasks,
+            parent_lock: parent_locked.then_some(common::models::ParentLock { until: parent_until }),
         })
     }
 
@@ -1031,6 +1055,30 @@ mod tests {
             blocked_domains: Vec::new(),
             app_groups: Vec::new(),
             app_approval: None,
+            parent_lock: None,
+        }
+    }
+
+    // #28: the parent lock round-trips through the cache; a "for today" lock is
+    // no longer in force once its end has passed.
+    #[test]
+    fn parent_lock_is_cached_and_expires() {
+        use common::models::ParentLock;
+        let db = Db::open(Some(":memory:")).unwrap();
+        assert!(db.get_cached_enforcement(1000).unwrap().parent_lock.is_none());
+        let now = chrono::Utc::now().timestamp();
+        for (lock, in_force) in [
+            (Some(ParentLock { until: None }), true),
+            (Some(ParentLock { until: Some(now + 3600) }), true),
+            (Some(ParentLock { until: Some(now - 1) }), false),
+            (None, false),
+        ] {
+            let mut cfg = user_config(1000, false);
+            cfg.parent_lock = lock;
+            db.apply_config_push(&[cfg]).unwrap();
+            let e = db.get_cached_enforcement(1000).unwrap();
+            assert_eq!(e.parent_lock, lock);
+            assert_eq!(e.parent_locked_now(), in_force, "{lock:?}");
         }
     }
 

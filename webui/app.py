@@ -1009,6 +1009,30 @@ def notify_profile(profile_id):
     return redirect(url_for("profile_detail", profile_id=profile_id))
 
 
+# A parent's lock (#28): independent of time — lock "today" (until midnight) or
+# "until_unlocked"; unlock gives back exactly the time there was.
+@app.route("/profiles/<profile_id>/lock", methods=["POST"])
+@require_login
+def lock_profile(profile_id):
+    mode = request.form.get("mode", "today")
+    r = api("POST", f"/profiles/{profile_id}/lock", json={"mode": mode})
+    if r is not None and r.ok:
+        flash(t("flash.parent_locked_today" if mode == "today" else "flash.parent_locked"), "success")
+    else:
+        flash(t("flash.lock_failed"), "danger")
+    return redirect(url_for("profile_detail", profile_id=profile_id))
+
+
+@app.route("/profiles/<profile_id>/unlock", methods=["POST"])
+@require_login
+def unlock_profile(profile_id):
+    r = api("POST", f"/profiles/{profile_id}/unlock")
+    flash(t("flash.parent_unlocked") if (r is not None and r.ok) else t("flash.lock_failed"),
+          "success" if (r is not None and r.ok) else "danger")
+    return redirect(url_for("profile_detail", profile_id=profile_id))
+
+
+# Time-based "zero out today" lock, kept for the mobile app (it still calls it).
 @app.route("/profiles/<profile_id>/lock-now", methods=["POST"])
 @require_login
 def lock_now(profile_id):

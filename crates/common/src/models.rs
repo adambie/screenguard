@@ -38,6 +38,28 @@ pub struct UserConfig {
     /// New-app approval (#27): present only when the mode is on for the profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_approval: Option<AppApprovalConfig>,
+    /// A parent locked this profile (#28). Absent = not locked; absent from older
+    /// servers, ignored by older agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_lock: Option<ParentLock>,
+}
+
+/// A lock set by a parent (#28), independent of time: the user stays locked
+/// whatever time is left, the session is never ended, nothing is counted, and
+/// the remaining time is untouched for when the lock is lifted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentLock {
+    /// Unix seconds at which the lock ends by itself ("for today" = the parent's
+    /// next midnight). `None` = until a parent unlocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+}
+
+impl ParentLock {
+    /// Whether the lock is in force at `now` (unix seconds).
+    pub fn active_at(&self, now: i64) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
 }
 
 /// Apps a child may run while new-app approval is on; anything else is closed
@@ -134,6 +156,27 @@ pub enum EnforceAction {
 pub enum UserStatus {
     Managed,
     Unmanaged,
+}
+
+#[cfg(test)]
+mod parent_lock_tests {
+    use super::ParentLock;
+
+    #[test]
+    fn active_until_its_end() {
+        assert!(ParentLock { until: None }.active_at(i64::MAX));
+        let today = ParentLock { until: Some(1_000) };
+        assert!(today.active_at(999));
+        assert!(!today.active_at(1_000));
+    }
+
+    #[test]
+    fn wire_shape_is_minimal() {
+        assert_eq!(serde_json::to_string(&ParentLock { until: None }).unwrap(), "{}");
+        assert_eq!(serde_json::to_string(&ParentLock { until: Some(5) }).unwrap(), r#"{"until":5}"#);
+        let p: ParentLock = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.until, None);
+    }
 }
 
 #[cfg(test)]

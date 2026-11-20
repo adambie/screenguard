@@ -166,17 +166,36 @@
             <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;
                         color:var(--t2);margin-bottom:12px">{{ t('profile.card_screen_time') }}</div>
             <div class="d-flex flex-column gap-3">
-              <form method="post" action="{{ url_for('lock_now', profile_id=profile.id) }}">
-                <button type="submit"
-                        class="btn w-100 d-flex align-items-center justify-content-center gap-2"
-                        style="font-size:13px;padding:9px 12px;border:1px solid rgba(220,38,38,.45);color:var(--er);background:rgba(220,38,38,.07)"
-                        onclick='return confirm({{ t("profile.confirm_zero_out") | tojson }})'>
-                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0">
-                    <path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2zm3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z"/>
-                  </svg>
-                  {{ t('profile.btn_lock') }}
+              {# #28: a parent's lock, independent of time #}
+              {% if ts.parent_lock %}
+              <div class="d-flex align-items-center gap-2" style="font-size:13px;color:var(--er);font-weight:600">
+                <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0"><path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2zm3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z"/></svg>
+                {{ t('profile.locked_until_midnight') if ts.parent_lock.until else t('profile.locked_until_unlocked') }}
+              </div>
+              <form method="post" action="{{ url_for('unlock_profile', profile_id=profile.id) }}">
+                <button type="submit" class="btn w-100 d-flex align-items-center justify-content-center gap-2"
+                        style="font-size:13px;padding:9px 12px;border:1px solid rgba(22,163,74,.45);color:var(--ok);background:rgba(22,163,74,.07)">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0"><path d="M11 1a2 2 0 0 0-2 2v4a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h5V3a3 3 0 0 1 6 0v4a.5.5 0 0 1-1 0V3a2 2 0 0 0-2-2z"/></svg>
+                  {{ t('profile.btn_unlock') }}
                 </button>
               </form>
+              {% else %}
+              {% for mode, label, confirm_key in [('today', 'profile.btn_lock_today', 'profile.confirm_lock_today'),
+                                                  ('until_unlocked', 'profile.btn_lock_until_unlocked', 'profile.confirm_lock_until_unlocked')] %}
+              <form method="post" action="{{ url_for('lock_profile', profile_id=profile.id) }}">
+                <input type="hidden" name="mode" value="{{ mode }}">
+                <button type="submit" class="btn w-100 d-flex align-items-center justify-content-center gap-2"
+                        style="font-size:13px;padding:9px 12px;border:1px solid rgba(220,38,38,.45);color:var(--er);background:rgba(220,38,38,.07)"
+                        onclick='return confirm({{ t(confirm_key, name=profile.display_name) | tojson }})'>
+                  <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0"><path d="M8 1a2 2 0 0 1 2 2v4H6V3a2 2 0 0 1 2-2zm3 6V3a3 3 0 0 0-6 0v4a2 2 0 0 0-2 2v5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z"/></svg>
+                  {{ t(label) }}
+                </button>
+              </form>
+              {% endfor %}
+              <div style="font-size:11.5px;color:var(--t2);margin-top:-6px">{{ t('profile.lock_keeps_time') }}</div>
+              {# Time-based lock from the mobile app, or a deduction: undo today's
+                 negative adjustments (the previous "Unlock"). #}
+              {% if can_unlock %}
               <form method="post" action="{{ url_for('add_adjustment', profile_id=profile.id) }}">
                 <input type="hidden" name="target_date" value="{{ today }}">
                 <input type="hidden" name="minutes" value="{{ ((ts.adjustments_minutes or 0) * -1) | int }}">
@@ -191,9 +210,11 @@
                   <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0">
                     <path d="M11 1a2 2 0 0 0-2 2v4a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h5V3a3 3 0 0 1 6 0v4a.5.5 0 0 1-1 0V3a2 2 0 0 0-2-2z"/>
                   </svg>
-                  {{ t('profile.btn_unlock') }}
+                  {{ t('profile.btn_restore_time') }}
                 </button>
               </form>
+              {% endif %}
+              {% endif %}
             </div>
           </div>
         </div>

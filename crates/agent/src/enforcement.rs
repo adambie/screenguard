@@ -35,6 +35,13 @@ fn offline_evaluate(uid: u32, db: &Db) -> Result<EnforceAction> {
     let today = now.date_naive();
     let weekday = today.weekday().num_days_from_monday() as u8;
 
+    // 0. A parent's lock (#28) wins over time and schedules — and a "for today"
+    // lock ends by itself at its `until`, even while offline.
+    if db.get_cached_enforcement(uid)?.parent_locked_now() {
+        tracing::info!("uid={uid}: locked by a parent (offline evaluation)");
+        return Ok(EnforceAction::Lock);
+    }
+
     // 1. Check schedule windows.
     let schedules = db.get_cached_schedules(uid)?;
     let (in_window, window_remaining_minutes) = if schedules.is_empty() {
@@ -140,12 +147,16 @@ pub async fn execute_lock(
     db: &Arc<Mutex<Db>>,
     locked_uids: &Arc<Mutex<HashSet<u32>>>,
 ) -> Result<bool> {
-    let (session_ids, grace_minutes, language, preserve_tasks) = {
+    let (session_ids, grace_minutes, language, preserve_tasks, parent_locked) = {
         let db = db.lock().await;
         let sessions = db.get_all_session_ids(uid)?;
         let enforcement = db.get_cached_enforcement(uid)?;
-        (sessions, enforcement.lockout_grace_minutes, enforcement.language, enforcement.preserve_tasks_on_lock)
+        let parent_locked = enforcement.parent_locked_now();
+        (sessions, enforcement.lockout_grace_minutes, enforcement.language, enforcement.preserve_tasks_on_lock, parent_locked)
     };
+    // A parent's lock (#28) is a pause, not "time is up": the session is never
+    // ended, whatever "keep apps and tasks running" says.
+    let preserve_tasks = preserve_tasks || parent_locked;
 
     if session_ids.is_empty() {
         return Ok(true);
@@ -153,9 +164,14 @@ pub async fn execute_lock(
 
     // Final warning before the screen locks.
     if should_warn_before_lock(grace_minutes) {
+        let title = if parent_locked {
+            crate::i18n::notif_parent_lock_title(&language)
+        } else {
+            crate::i18n::notif_lock_title(&language)
+        };
         let _ = crate::dbus::send_desktop_notification(
             uid,
-            crate::i18n::notif_lock_title(&language),
+            title,
             crate::i18n::notif_lock_body(&language),
         ).await;
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
@@ -165,7 +181,11 @@ pub async fn execute_lock(
     crate::dbus::lock_sessions(&session_ids).await?;
 
     if lock_behavior(preserve_tasks) == LockBehavior::PreserveAndRelock {
-        tracing::info!("Keeping sessions running while uid={uid} remains locked");
+        if parent_locked {
+            tracing::info!("Locked by a parent: keeping sessions of uid={uid} running until unlocked");
+        } else {
+            tracing::info!("Keeping sessions running while uid={uid} remains locked");
+        }
         return Ok(false);
     }
 
@@ -192,6 +212,50 @@ pub async fn execute_lock(
     }
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod parent_lock_tests {
+    use super::offline_evaluate;
+    use crate::db::Db;
+    use common::models::{EnforceAction, ParentLock, UserConfig, UserStatus};
+
+    fn cfg(lock: Option<ParentLock>) -> UserConfig {
+        UserConfig {
+            local_uid: 1000,
+            profile_id: uuid::Uuid::new_v4(),
+            status: UserStatus::Managed,
+            schedules: Vec::new(),
+            daily_limits: Vec::new(), // no limit: time alone would allow
+            adjustments_today: 0,
+            adjustment_message: None,
+            lockout_grace_minutes: 5,
+            preserve_tasks_on_lock: false,
+            warning_thresholds_minutes: vec![15, 5, 1],
+            language: "en".to_string(),
+            blocked_domains: Vec::new(),
+            app_groups: Vec::new(),
+            app_approval: None,
+            parent_lock: lock,
+        }
+    }
+
+    // #28: offline, a parent's lock locks even with time to spare, and a lock
+    // "for today" lets go by itself once its end has passed.
+    #[test]
+    fn offline_parent_lock_locks_and_expires() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        for (lock, expected) in [
+            (None, EnforceAction::Allow),
+            (Some(ParentLock { until: None }), EnforceAction::Lock),
+            (Some(ParentLock { until: Some(now + 600) }), EnforceAction::Lock),
+            (Some(ParentLock { until: Some(now - 1) }), EnforceAction::Allow),
+        ] {
+            db.apply_config_push(&[cfg(lock)]).unwrap();
+            assert_eq!(offline_evaluate(1000, &db).unwrap(), expected, "{lock:?}");
+        }
+    }
 }
 
 #[cfg(test)]
