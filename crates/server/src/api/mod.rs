@@ -54,6 +54,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Adjustments
         .route("/profiles/{id}/adjustments", get(profiles::list_adjustments).post(profiles::create_adjustment))
         .route("/profiles/{id}/lock-now", post(profiles::lock_now))
+        .route("/profiles/{id}/lock", post(profiles::lock_profile))
+        .route("/profiles/{id}/unlock", post(profiles::unlock_profile))
         .route("/profiles/{id}/notify", post(profiles::notify_profile))
         // Blocked domains
         .route("/profiles/{id}/blocked-domains", get(profiles::get_blocked_domains).put(profiles::set_blocked_domains).post(profiles::add_blocked_domain))
@@ -401,6 +403,74 @@ mod tests {
         assert!(r["requests"].as_array().unwrap().is_empty());
         let (s, _) = call(&app, Method::GET, &format!("{base}/apps"), None, None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    // #28: a parent's lock is separate from time — locking writes no adjustment,
+    // the child is locked whatever time is left, the agent config carries the lock,
+    // and unlocking gives back exactly the time there was (extra time included).
+    #[tokio::test]
+    async fn parent_lock_leaves_time_alone() {
+        let (app, state) = app_with_state().await;
+        let tok = admin_token(&app).await;
+        let db = &state.db;
+        let p = crate::db::create_profile(db, "Kid").await.unwrap().id;
+        let (agent, au) = crate::app_usage::tests::agent_with_user(db, "laptop", 1001).await;
+        crate::db::update_agent_user(db, au, Some(p), Some("managed")).await.unwrap();
+        crate::db::replace_daily_limits(db, p, &(0..7).map(|d| (d, 120)).collect::<Vec<_>>()).await.unwrap();
+        let today = chrono::Local::now().date_naive().to_string();
+        crate::db::add_usage_seconds(db, au, &today, 30 * 60).await.unwrap();
+        crate::db::create_adjustment(db, p, &today, 20, Some("extra"), None).await.unwrap();
+        let status = |app: Router, tok: String| async move {
+            call(&app, Method::GET, &format!("/profiles/{p}/status"), Some(&tok), None).await.1["profile"]["today"].clone()
+        };
+        let before = status(app.clone(), tok.clone()).await;
+        assert_eq!((before["remaining_minutes"].as_i64(), before["enforce"].as_str()), (Some(110), Some("allow")));
+        assert!(before["parent_lock"].is_null());
+
+        // lock until unlocked
+        let (s, _) = call(&app, Method::POST, &format!("/profiles/{p}/lock"), Some(&tok), Some(json!({ "mode": "until_unlocked" }))).await;
+        assert_eq!(s, StatusCode::OK);
+        let locked = status(app.clone(), tok.clone()).await;
+        assert_eq!(locked["enforce"], "lock");
+        assert_eq!(locked["remaining_minutes"], 110, "time untouched");
+        assert_eq!(locked["adjustments_minutes"], 20, "no adjustment written");
+        assert_eq!(locked["parent_lock"], json!({ "until": null }));
+        let entries = crate::remaining::calculate_remaining_for_agent(db, agent, "UTC", "UTC", &[(1001, 0)]).await.unwrap();
+        assert_eq!(entries[0].enforce, common::models::EnforceAction::Lock);
+        let push = crate::remaining::build_config_push(db, agent, 1).await.unwrap();
+        assert_eq!(push.users[0].parent_lock, Some(common::models::ParentLock { until: None }));
+
+        // unlock: same time as before, extra time kept
+        let (s, body) = call(&app, Method::POST, &format!("/profiles/{p}/unlock"), Some(&tok), None).await;
+        assert_eq!((s, body["unlocked"].as_bool()), (StatusCode::OK, Some(true)));
+        let after = status(app.clone(), tok.clone()).await;
+        assert_eq!((after["remaining_minutes"].as_i64(), after["enforce"].as_str()), (Some(110), Some("allow")));
+        assert!(after["parent_lock"].is_null());
+        assert_eq!(crate::remaining::build_config_push(db, agent, 2).await.unwrap().users[0].parent_lock, None);
+
+        // lock for today: ends at the next midnight
+        call(&app, Method::POST, &format!("/profiles/{p}/lock"), Some(&tok), Some(json!({ "mode": "today" }))).await;
+        let until = status(app.clone(), tok.clone()).await["parent_lock"]["until"].as_i64().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        assert!(until > now && until <= now + 25 * 3600, "{until} vs {now}");
+        // an expired lock is no lock
+        crate::db::set_parent_lock(db, p, Some(now - 1)).await.unwrap();
+        assert_eq!(status(app.clone(), tok.clone()).await["enforce"], "allow");
+
+        let (s, _) = call(&app, Method::POST, &format!("/profiles/{p}/lock"), Some(&tok), Some(json!({ "mode": "forever" }))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = call(&app, Method::POST, &format!("/profiles/{}/lock", uuid::Uuid::new_v4()), Some(&tok), Some(json!({ "mode": "today" }))).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn next_midnight_is_tomorrow_00_00_in_that_zone() {
+        use chrono::{TimeZone, Timelike};
+        let ts = crate::remaining::next_midnight_ts("Europe/Warsaw");
+        let local = chrono_tz::Europe::Warsaw.timestamp_opt(ts, 0).unwrap();
+        assert_eq!((local.hour(), local.minute()), (0, 0));
+        let now = chrono::Utc::now().timestamp();
+        assert!(ts > now && ts <= now + 25 * 3600);
     }
 
     async fn call(app: &Router, method: Method, path: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {

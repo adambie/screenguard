@@ -385,5 +385,16 @@
   "dayrules.from": "Das",
   "dayrules.to": "Às",
   "dayrules.blocked": "Bloqueado",
-  "dayrules.tz_note": "Horários em {tz} (Configurações)."
+  "dayrules.tz_note": "Horários em {tz} (Configurações).",
+  "profile.btn_lock_today": "Bloquear por hoje",
+  "profile.btn_lock_until_unlocked": "Bloquear até desbloquear",
+  "profile.confirm_lock_today": "Bloquear os computadores de {name} até à meia-noite? O tempo restante é mantido.",
+  "profile.confirm_lock_until_unlocked": "Bloquear os computadores de {name} até os desbloquear? O tempo restante é mantido.",
+  "profile.locked_until_midnight": "Bloqueado até à meia-noite",
+  "profile.locked_until_unlocked": "Bloqueado até desbloquear",
+  "profile.lock_keeps_time": "O tempo restante é mantido; as apps continuam abertas por trás do bloqueio.",
+  "profile.btn_restore_time": "Repor o tempo de hoje",
+  "flash.parent_locked_today": "Bloqueado até à meia-noite.",
+  "flash.parent_locked": "Bloqueado até desbloquear.",
+  "flash.parent_unlocked": "Desbloqueado."
 }

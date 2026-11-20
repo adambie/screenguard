@@ -394,5 +394,16 @@
   "dayrules.from": "From",
   "dayrules.to": "To",
   "dayrules.blocked": "Blocked",
-  "dayrules.tz_note": "Times are in {tz} (Settings)."
+  "dayrules.tz_note": "Times are in {tz} (Settings).",
+  "profile.btn_lock_today": "Lock for today",
+  "profile.btn_lock_until_unlocked": "Lock until I unlock",
+  "profile.confirm_lock_today": "Lock {name}'s computers until midnight? Their remaining time is kept.",
+  "profile.confirm_lock_until_unlocked": "Lock {name}'s computers until you unlock them? Their remaining time is kept.",
+  "profile.locked_until_midnight": "Locked until midnight",
+  "profile.locked_until_unlocked": "Locked until you unlock",
+  "profile.lock_keeps_time": "Remaining time is kept; apps stay open behind the lock.",
+  "profile.btn_restore_time": "Restore today's time",
+  "flash.parent_locked_today": "Locked until midnight.",
+  "flash.parent_locked": "Locked until you unlock.",
+  "flash.parent_unlocked": "Unlocked."
 }

@@ -766,7 +766,13 @@ impl HeartbeatLoop {
                         if is_new {
                             // Log the reason so it shows up in journalctl.
                             let uid = entry.local_uid;
-                            if entry.current_window_ends_at.is_none() {
+                            let parent_locked = self.db.lock().await
+                                .get_cached_enforcement(uid)
+                                .map(|e| e.parent_locked_now())
+                                .unwrap_or(false);
+                            if parent_locked {
+                                tracing::info!("Locking uid={uid}: locked by a parent (#28)");
+                            } else if entry.current_window_ends_at.is_none() {
                                 let next = entry.next_window_starts_at
                                     .map(|t| format!("{}", t.format("%H:%M")))
                                     .unwrap_or_else(|| "none today".to_string());
@@ -1370,6 +1376,7 @@ mod tests {
             blocked_domains: Vec::new(),
             app_groups: Vec::new(),
             app_approval: None,
+            parent_lock: None,
         }
     }
 

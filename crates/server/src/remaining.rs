@@ -69,6 +69,23 @@ pub async fn calculate_remaining_for_agent(
         // Group time on the profile's other computers (the agent adds its own).
         let group_usage_elsewhere = crate::app_usage::group_usage_elsewhere(pool, profile_id, agent_id, &today_str).await?;
 
+        // 5b. A parent's lock (#28) wins over everything else: lock, but leave the
+        // time untouched — remaining is reported as it is, nothing is deducted.
+        if db::active_parent_lock(pool, profile_id, chrono::Utc::now().timestamp()).await?.is_some() {
+            entries.push(RemainingEntry {
+                local_uid: *local_uid,
+                remaining_minutes: remaining,
+                limit_today_minutes: limit_today,
+                used_today_minutes: used_minutes as u32,
+                adjustments_today_minutes: adjustments,
+                current_window_ends_at: None,
+                next_window_starts_at: None,
+                enforce: EnforceAction::Lock,
+                group_usage_elsewhere,
+            });
+            continue;
+        }
+
         // 6. Schedule window check (times converted from admin_tz to agent_tz).
         let schedules = db::get_schedules(pool, profile_id).await?;
         let converted_schedules: Vec<crate::db::Schedule> = schedules
@@ -223,6 +240,7 @@ pub async fn build_config_push(pool: &DbPool, agent_id: Uuid, config_version: i6
             blocked_domains,
             app_groups,
             app_approval: crate::app_approvals::config(pool, profile_id).await?,
+            parent_lock: db::active_parent_lock(pool, profile_id, chrono::Utc::now().timestamp()).await?,
         });
     }
 
@@ -230,6 +248,19 @@ pub async fn build_config_push(pool: &DbPool, agent_id: Uuid, config_version: i6
 }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
+
+/// Unix seconds of the next midnight in `tz` (an IANA name; UTC if unknown) —
+/// when a parent's "lock for today" (#28) ends by itself. If that midnight does
+/// not exist (a DST jump at 00:00), the first moment after it.
+pub fn next_midnight_ts(tz: &str) -> i64 {
+    let tz: chrono_tz::Tz = tz.parse().unwrap_or(chrono_tz::UTC);
+    let now = chrono::Utc::now().with_timezone(&tz);
+    let next_day = now.date_naive().succ_opt().unwrap_or(now.date_naive());
+    (0..=3)
+        .find_map(|h| tz.from_local_datetime(&next_day.and_hms_opt(h, 0, 0)?).earliest())
+        .map(|t| t.timestamp())
+        .unwrap_or(now.timestamp() + 86_400)
+}
 
 fn schedule_time_in_agent_tz(naive: NaiveTime, admin_tz: &str, agent_tz: &str) -> NaiveTime {
     if admin_tz == agent_tz {

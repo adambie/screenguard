@@ -385,5 +385,16 @@
   "dayrules.from": "Od",
   "dayrules.to": "Do",
   "dayrules.blocked": "Zablokowane",
-  "dayrules.tz_note": "Godziny w strefie {tz} (Ustawienia)."
+  "dayrules.tz_note": "Godziny w strefie {tz} (Ustawienia).",
+  "profile.btn_lock_today": "Zablokuj na dziś",
+  "profile.btn_lock_until_unlocked": "Zablokuj do odblokowania",
+  "profile.confirm_lock_today": "Zablokować komputery {name} do północy? Pozostały czas zostanie zachowany.",
+  "profile.confirm_lock_until_unlocked": "Zablokować komputery {name} do czasu odblokowania? Pozostały czas zostanie zachowany.",
+  "profile.locked_until_midnight": "Zablokowane do północy",
+  "profile.locked_until_unlocked": "Zablokowane do odblokowania",
+  "profile.lock_keeps_time": "Pozostały czas zostaje zachowany; aplikacje pozostają otwarte pod blokadą.",
+  "profile.btn_restore_time": "Przywróć dzisiejszy czas",
+  "flash.parent_locked_today": "Zablokowano do północy.",
+  "flash.parent_locked": "Zablokowano do odblokowania.",
+  "flash.parent_unlocked": "Odblokowano."
 }

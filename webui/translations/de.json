@@ -385,5 +385,16 @@
   "dayrules.from": "Von",
   "dayrules.to": "Bis",
   "dayrules.blocked": "Gesperrt",
-  "dayrules.tz_note": "Zeiten in {tz} (Einstellungen)."
+  "dayrules.tz_note": "Zeiten in {tz} (Einstellungen).",
+  "profile.btn_lock_today": "Für heute sperren",
+  "profile.btn_lock_until_unlocked": "Sperren, bis ich entsperre",
+  "profile.confirm_lock_today": "Die Computer von {name} bis Mitternacht sperren? Die verbleibende Zeit bleibt erhalten.",
+  "profile.confirm_lock_until_unlocked": "Die Computer von {name} sperren, bis Sie sie entsperren? Die verbleibende Zeit bleibt erhalten.",
+  "profile.locked_until_midnight": "Gesperrt bis Mitternacht",
+  "profile.locked_until_unlocked": "Gesperrt, bis Sie entsperren",
+  "profile.lock_keeps_time": "Die verbleibende Zeit bleibt erhalten; Apps bleiben hinter der Sperre geöffnet.",
+  "profile.btn_restore_time": "Heutige Zeit wiederherstellen",
+  "flash.parent_locked_today": "Gesperrt bis Mitternacht.",
+  "flash.parent_locked": "Gesperrt, bis Sie entsperren.",
+  "flash.parent_unlocked": "Entsperrt."
 }

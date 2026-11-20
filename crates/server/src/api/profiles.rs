@@ -64,6 +64,52 @@ pub struct PatchProfileBody {
     pub lockout_grace_minutes: Option<u32>,
 }
 
+// ── parent lock (#28) ─────────────────────────────────────────────────────────
+//
+// Lock / unlock a profile independently of its time: nothing is written to
+// time_adjustments, so extra time and deductions survive a lock. While locked
+// the server answers every heartbeat with Lock (time untouched) and the config
+// carries the lock, so agents keep it offline and never end the session.
+// `/lock-now` (time-based, above) stays as it was for the mobile app.
+
+#[derive(Deserialize)]
+pub struct LockBody {
+    /// `today` (ends at the admin's next midnight) or `until_unlocked`.
+    pub mode: String,
+}
+
+pub async fn lock_profile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<LockBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    db::get_profile(&state.db, id).await.map_err(internal)?.ok_or_else(not_found)?;
+    let until = match body.mode.as_str() {
+        "today" => {
+            let tz = db::get_admin_timezone(&state.db).await.unwrap_or_else(|_| "UTC".to_string());
+            Some(remaining::next_midnight_ts(&tz))
+        }
+        "until_unlocked" => None,
+        _ => {
+            return Err((StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "mode must be today or until_unlocked" }))));
+        }
+    };
+    db::set_parent_lock(&state.db, id, until).await.map_err(internal)?;
+    bump_and_propagate(&state, id).await.map_err(internal)?;
+    Ok(Json(serde_json::json!({ "parent_lock": { "until": until } })))
+}
+
+pub async fn unlock_profile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    db::get_profile(&state.db, id).await.map_err(internal)?.ok_or_else(not_found)?;
+    let was_locked = db::clear_parent_lock(&state.db, id).await.map_err(internal)?;
+    bump_and_propagate(&state, id).await.map_err(internal)?;
+    Ok(Json(serde_json::json!({ "unlocked": was_locked })))
+}
+
 fn lock_now_adjustment(limit: i32, adjustments: i32, used_minutes: i32) -> i32 {
     let remaining = (limit + adjustments - used_minutes).max(0);
     -remaining - adjustments

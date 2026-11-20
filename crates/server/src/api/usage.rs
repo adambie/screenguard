@@ -199,7 +199,8 @@ pub async fn get_status(
         }));
     }
 
-    let enforce = if remaining <= 0 { "lock" } else { "allow" };
+    let parent_lock = db::active_parent_lock(&state.db, id, chrono::Utc::now().timestamp()).await.map_err(internal)?;
+    let enforce = if remaining <= 0 || parent_lock.is_some() { "lock" } else { "allow" };
 
     Ok(Json(serde_json::json!({
         "profile": {
@@ -213,6 +214,9 @@ pub async fn get_status(
                 "adjustments_minutes": adj,
                 "remaining_minutes": remaining,
                 "enforce": enforce,
+                // #28: set while a parent's lock is in force; `until` null = until unlocked.
+                // Always an explicit object (never `{}`, which templates treat as false).
+                "parent_lock": parent_lock.map(|l| serde_json::json!({ "until": l.until })),
             },
             "agents": agents_out,
         }

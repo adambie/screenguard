@@ -385,5 +385,16 @@
   "dayrules.from": "De",
   "dayrules.to": "À",
   "dayrules.blocked": "Bloqué",
-  "dayrules.tz_note": "Heures en {tz} (Paramètres)."
+  "dayrules.tz_note": "Heures en {tz} (Paramètres).",
+  "profile.btn_lock_today": "Verrouiller pour aujourd'hui",
+  "profile.btn_lock_until_unlocked": "Verrouiller jusqu'à déverrouillage",
+  "profile.confirm_lock_today": "Verrouiller les ordinateurs de {name} jusqu'à minuit ? Le temps restant est conservé.",
+  "profile.confirm_lock_until_unlocked": "Verrouiller les ordinateurs de {name} jusqu'à ce que vous les déverrouilliez ? Le temps restant est conservé.",
+  "profile.locked_until_midnight": "Verrouillé jusqu'à minuit",
+  "profile.locked_until_unlocked": "Verrouillé jusqu'à déverrouillage",
+  "profile.lock_keeps_time": "Le temps restant est conservé ; les applis restent ouvertes derrière le verrou.",
+  "profile.btn_restore_time": "Rétablir le temps d'aujourd'hui",
+  "flash.parent_locked_today": "Verrouillé jusqu'à minuit.",
+  "flash.parent_locked": "Verrouillé jusqu'à déverrouillage.",
+  "flash.parent_unlocked": "Déverrouillé."
 }
