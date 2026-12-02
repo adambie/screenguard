@@ -395,5 +395,16 @@
   "dayrules.from": "Ettől",
   "dayrules.to": "Eddig",
   "dayrules.blocked": "Tiltva",
-  "dayrules.tz_note": "Az idők {tz} időzóna szerint értendők (Beállítások)."
+  "dayrules.tz_note": "Az idők {tz} időzóna szerint értendők (Beállítások).",
+  "profile.btn_lock_today": "Zárolás mára",
+  "profile.btn_lock_until_unlocked": "Zárolás feloldásig",
+  "profile.confirm_lock_today": "Zárolod {name} számítógépeit éjfélig? A hátralévő idő megmarad.",
+  "profile.confirm_lock_until_unlocked": "Zárolod {name} számítógépeit, amíg fel nem oldod? A hátralévő idő megmarad.",
+  "profile.locked_until_midnight": "Éjfélig zárolva",
+  "profile.locked_until_unlocked": "Zárolva, amíg fel nem oldod",
+  "profile.lock_keeps_time": "A hátralévő idő megmarad; az alkalmazások nyitva maradnak a zárolás mögött.",
+  "profile.btn_restore_time": "A mai idő visszaállítása",
+  "flash.parent_locked_today": "Zárolva éjfélig.",
+  "flash.parent_locked": "Zárolva, amíg fel nem oldod.",
+  "flash.parent_unlocked": "Feloldva."
 }
