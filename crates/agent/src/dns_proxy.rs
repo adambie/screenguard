@@ -9,6 +9,40 @@ use tokio::time::timeout;
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a looked-up upstream resolver is reused before resolv.conf is read again.
+/// A laptop that moves to another network then forwards to the new network's resolver
+/// within this time, instead of to one that is no longer reachable.
+const UPSTREAM_REFRESH: Duration = Duration::from_secs(30);
+
+/// The upstream resolver, re-read from resolv.conf at most every `refresh`.
+struct Upstream {
+    refresh: Duration,
+    read: fn() -> SocketAddr,
+    cached: std::sync::Mutex<Option<(SocketAddr, std::time::Instant)>>,
+}
+
+impl Upstream {
+    fn new(refresh: Duration, read: fn() -> SocketAddr) -> Self {
+        Self { refresh, read, cached: std::sync::Mutex::new(None) }
+    }
+
+    fn get(&self) -> SocketAddr {
+        let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((addr, _)) = (*cached).filter(|(_, at)| at.elapsed() < self.refresh) {
+            return addr;
+        }
+        // Two small file reads, at most once per `refresh`.
+        let addr = (self.read)();
+        match *cached {
+            None => tracing::info!("DNS proxy upstream: {addr}"),
+            Some((old, _)) if old != addr => tracing::info!("DNS proxy upstream changed: {old} -> {addr}"),
+            _ => {}
+        }
+        *cached = Some((addr, std::time::Instant::now()));
+        addr
+    }
+}
+
 /// Handle to a running per-UID DNS proxy. Aborts listener tasks on drop.
 pub struct ProxyHandle {
     blocklist: Arc<RwLock<Vec<String>>>,
@@ -36,15 +70,16 @@ impl Drop for ProxyHandle {
 /// domains get an NXDOMAIN response; everything else is forwarded to the
 /// upstream resolver.
 pub fn spawn(uid: u32, port: u16, blocked_domains: Vec<String>) -> Result<ProxyHandle> {
-    let upstream = read_upstream_resolver();
-    tracing::debug!("DNS proxy for UID {uid} on port {port}, upstream {upstream}");
+    let upstream = Arc::new(Upstream::new(UPSTREAM_REFRESH, read_upstream_resolver));
+    tracing::debug!("DNS proxy for UID {uid} on port {port}");
 
     let blocklist = Arc::new(RwLock::new(blocked_domains));
     let mut tasks = Vec::new();
 
     let bl = blocklist.clone();
+    let up = upstream.clone();
     tasks.push(tokio::spawn(async move {
-        if let Err(e) = run_udp(port, bl, upstream).await {
+        if let Err(e) = run_udp(port, bl, up).await {
             tracing::error!("DNS proxy UDP stopped (uid {uid}): {e}");
         }
     }));
@@ -62,7 +97,7 @@ pub fn spawn(uid: u32, port: u16, blocked_domains: Vec<String>) -> Result<ProxyH
 async fn run_udp(
     port: u16,
     blocklist: Arc<RwLock<Vec<String>>>,
-    upstream: SocketAddr,
+    upstream: Arc<Upstream>,
 ) -> Result<()> {
     let socket = Arc::new(UdpSocket::bind(format!("127.0.0.1:{port}")).await?);
     tracing::info!("DNS proxy UDP listening on 127.0.0.1:{port}");
@@ -73,8 +108,9 @@ async fn run_udp(
         let query = buf[..len].to_vec();
         let blocked_snapshot = blocklist.read().await.clone();
         let sock = socket.clone();
+        let upstream = upstream.clone();
         tokio::spawn(async move {
-            if let Some(resp) = handle_query(&query, &blocked_snapshot, upstream).await {
+            if let Some(resp) = handle_query(&query, &blocked_snapshot, &upstream).await {
                 let _ = sock.send_to(&resp, peer).await;
             }
         });
@@ -84,7 +120,7 @@ async fn run_udp(
 async fn run_tcp(
     port: u16,
     blocklist: Arc<RwLock<Vec<String>>>,
-    upstream: SocketAddr,
+    upstream: Arc<Upstream>,
 ) -> Result<()> {
     let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
     tracing::info!("DNS proxy TCP listening on 127.0.0.1:{port}");
@@ -92,14 +128,14 @@ async fn run_tcp(
     loop {
         let (stream, _peer) = listener.accept().await?;
         let bl = blocklist.clone();
-        tokio::spawn(handle_tcp_connection(stream, bl, upstream));
+        tokio::spawn(handle_tcp_connection(stream, bl, upstream.clone()));
     }
 }
 
 async fn handle_tcp_connection(
     mut stream: tokio::net::TcpStream,
     blocklist: Arc<RwLock<Vec<String>>>,
-    upstream: SocketAddr,
+    upstream: Arc<Upstream>,
 ) {
     // DNS over TCP: each message is prefixed with a 2-byte big-endian length.
     loop {
@@ -118,7 +154,7 @@ async fn handle_tcp_connection(
         }
 
         let blocked_snapshot = blocklist.read().await.clone();
-        let resp = handle_query(&query, &blocked_snapshot, upstream).await;
+        let resp = handle_query(&query, &blocked_snapshot, &upstream).await;
 
         match resp {
             Some(resp) => {
@@ -138,7 +174,7 @@ async fn handle_tcp_connection(
 async fn handle_query(
     query: &[u8],
     blocked: &[String],
-    upstream: SocketAddr,
+    upstream: &Upstream,
 ) -> Option<Vec<u8>> {
     if query.len() < 12 {
         return None;
@@ -148,7 +184,7 @@ async fn handle_query(
             tracing::info!("DNS: blocked {qname}");
             Some(make_nxdomain(query))
         }
-        _ => forward_udp(query, upstream).await,
+        _ => forward_udp(query, upstream.get()).await,
     }
 }
 
@@ -252,13 +288,34 @@ fn read_upstream_resolver() -> SocketAddr {
         }
     }
     let fallback: SocketAddr = "8.8.8.8:53".parse().unwrap();
-    tracing::warn!("No non-loopback nameserver in {RESOLV_CONF_PATHS:?}, using {fallback}");
+    // Logged at debug: this runs every UPSTREAM_REFRESH, and Upstream logs changes.
+    tracing::debug!("No non-loopback nameserver in {RESOLV_CONF_PATHS:?}, using {fallback}");
     fallback
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{first_upstream_nameserver, is_blocked, make_nxdomain, parse_qname};
+    use super::{first_upstream_nameserver, is_blocked, make_nxdomain, parse_qname, Upstream};
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::Duration;
+
+    /// The upstream is re-read once the refresh time has passed, and not before:
+    /// after a network change the new resolver is picked up without a restart.
+    #[test]
+    fn upstream_is_cached_then_re_read() {
+        static READS: AtomicU16 = AtomicU16::new(0);
+        fn read() -> SocketAddr {
+            let n = READS.fetch_add(1, Ordering::SeqCst);
+            SocketAddr::from(([192, 168, 0, 1 + n as u8], 53))
+        }
+        let up = Upstream::new(Duration::from_millis(100), read);
+        assert_eq!(up.get(), "192.168.0.1:53".parse().unwrap());
+        assert_eq!(up.get(), "192.168.0.1:53".parse().unwrap(), "cached within refresh");
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(up.get(), "192.168.0.2:53".parse().unwrap(), "re-read after refresh");
+        assert_eq!(READS.load(Ordering::SeqCst), 2);
+    }
 
     /// The forwarder must reach an IPv6 upstream (resolved often lists one first).
     #[tokio::test]
