@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent"
-version = "0.10.20"
+version = "0.10.21"
 dependencies = [
  "anyhow",
  "chrono",
