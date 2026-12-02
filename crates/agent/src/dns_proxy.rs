@@ -153,7 +153,10 @@ async fn handle_query(
 }
 
 async fn forward_udp(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    // Bind in the upstream's address family: an IPv4 socket can't reach an IPv6
+    // resolver (resolved's uplink list often has one first).
+    let local = if upstream.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let sock = UdpSocket::bind(local).await.ok()?;
     sock.connect(upstream).await.ok()?;
 
     timeout(DNS_TIMEOUT, sock.send(query)).await.ok()?.ok()?;
@@ -256,6 +259,22 @@ fn read_upstream_resolver() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::{first_upstream_nameserver, is_blocked, make_nxdomain, parse_qname};
+
+    /// The forwarder must reach an IPv6 upstream (resolved often lists one first).
+    #[tokio::test]
+    async fn forwards_to_an_ipv6_upstream() {
+        let Ok(server) = tokio::net::UdpSocket::bind("[::1]:0").await else {
+            return; // no IPv6 loopback on this machine
+        };
+        let upstream = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, from) = server.recv_from(&mut buf).await.unwrap();
+            server.send_to(&buf[..n], from).await.unwrap();
+        });
+        let resp = super::forward_udp(b"ping", upstream).await;
+        assert_eq!(resp.as_deref(), Some(&b"ping"[..]));
+    }
 
     #[test]
     fn upstream_skips_the_resolved_stub() {
