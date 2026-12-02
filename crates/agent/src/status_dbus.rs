@@ -15,8 +15,14 @@ struct PerUid {
     limited: bool,
 }
 
+/// (display name, not allowed today, remaining_seconds) of one limited app group.
+type AppGroup = (String, bool, u64);
+
 struct Shared {
     per_uid: HashMap<u32, PerUid>,
+    app_groups: HashMap<u32, Vec<AppGroup>>,
+    /// Unix seconds of the last `set_app_groups`; 0 = never.
+    app_groups_at: u64,
     server_url: String,
 }
 
@@ -53,6 +59,15 @@ impl AgentIface {
             None => (0i64, "allow".into(), 0u64, server_url, "en".into(), true),
         }
     }
+
+    /// Returns (updated_at, groups) with one (name, blocked, remaining_seconds)
+    /// per app group that has a limit today: name in the child's language,
+    /// blocked = not allowed at all today. Empty for unknown UIDs; updated_at
+    /// stays 0 while app tracking is off.
+    async fn app_groups(&self, uid: u32) -> (u64, Vec<AppGroup>) {
+        let s = self.shared.lock().await;
+        (s.app_groups_at, s.app_groups.get(&uid).cloned().unwrap_or_default())
+    }
 }
 
 pub struct Handle {
@@ -69,10 +84,7 @@ impl Handle {
         language: &str,
         limited: bool,
     ) {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now = unix_now();
         let mut s = self.shared.lock().await;
         s.per_uid.insert(uid, PerUid {
             remaining_seconds,
@@ -82,11 +94,37 @@ impl Handle {
             limited,
         });
     }
+
+    /// Replaces the published app group status of every user.
+    pub async fn set_app_groups(&self, status: &HashMap<u32, Vec<crate::app_limits::GroupStatus>>) {
+        let groups = status
+            .iter()
+            .map(|(uid, groups)| {
+                let list = groups
+                    .iter()
+                    .map(|g| (g.name.clone(), g.blocked(), g.remaining_seconds.max(0) as u64))
+                    .collect();
+                (*uid, list)
+            })
+            .collect();
+        let mut s = self.shared.lock().await;
+        s.app_groups = groups;
+        s.app_groups_at = unix_now();
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub async fn start(server_url: String) -> Result<Handle> {
     let shared = Arc::new(Mutex::new(Shared {
         per_uid: HashMap::new(),
+        app_groups: HashMap::new(),
+        app_groups_at: 0,
         server_url,
     }));
 
