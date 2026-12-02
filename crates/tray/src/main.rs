@@ -2,7 +2,7 @@ mod i18n;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use zbus::{interface, object_server::SignalEmitter, proxy, Connection};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, StructureBuilder, Value};
@@ -20,7 +20,13 @@ trait AgentInterface {
 
     /// Like `status`, plus whether a daily limit or schedule window applies today.
     async fn status2(&self, uid: u32) -> zbus::Result<(i64, String, u64, String, String, bool)>;
+
+    /// Returns (updated_at, groups) for the app groups with a limit today.
+    async fn app_groups(&self, uid: u32) -> zbus::Result<(u64, Vec<WireAppGroup>)>;
 }
+
+/// (name, not allowed today, remaining_seconds) of one limited app group.
+type WireAppGroup = (String, bool, u64);
 
 /// Agent status as seen by the tray. `limited` is `None` when talking to an
 /// older agent that only exposes `Status`.
@@ -50,6 +56,61 @@ async fn fetch_status(agent: &AgentInterfaceProxy<'_>, uid: u32) -> zbus::Result
     Ok(AgentStatus { remaining_seconds, enforce, updated_at, server_url, language, limited: None })
 }
 
+/// One managed-app group with a limit today, as reported by the agent.
+struct AppGroup {
+    name: String,
+    blocked: bool,
+    remaining_seconds: u64,
+}
+
+/// The agent's last app group report; `updated_at` 0 = none.
+#[derive(Default)]
+struct GroupReport {
+    updated_at: u64,
+    groups: Vec<AppGroup>,
+}
+
+/// Group reports older than this are not shown; the agent refreshes every 5 s.
+const GROUP_FRESH_SECS: u64 = 30;
+
+/// How long to leave an agent without `AppGroups` alone before asking again.
+const OLD_AGENT_RETRY: Duration = Duration::from_secs(300);
+
+/// App group data kept between polls.
+#[derive(Default)]
+struct GroupFeed {
+    report: GroupReport,
+    retry_at: Option<Instant>,
+}
+
+impl GroupFeed {
+    /// On errors other than an agent too old for `AppGroups` the previous
+    /// report stays; its `updated_at` lets it expire if the agent is gone.
+    async fn poll(&mut self, agent: &AgentInterfaceProxy<'_>, uid: u32) {
+        if self.retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        match agent.app_groups(uid).await {
+            Ok((updated_at, groups)) => {
+                let groups = groups
+                    .into_iter()
+                    .map(|(name, blocked, remaining_seconds)| AppGroup { name, blocked, remaining_seconds })
+                    .collect();
+                self.report = GroupReport { updated_at, groups };
+            }
+            Err(e) if is_unknown_method(&e) => {
+                self.report = GroupReport::default();
+                self.retry_at = Some(Instant::now() + OLD_AGENT_RETRY);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn is_unknown_method(e: &zbus::Error) -> bool {
+    matches!(e, zbus::Error::MethodError(name, ..) if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod")
+}
+
 // ── tray state ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +119,8 @@ struct TrayState {
     icon_name: String,
     title: String,
     tooltip: String,
+    /// One line per limited app group; also shown as menu items.
+    group_lines: Vec<String>,
 }
 
 impl TrayState {
@@ -67,10 +130,11 @@ impl TrayState {
             icon_name: "chronometer".into(),
             title: "ScreenGuard".into(),
             tooltip: i18n::tooltip_unavailable(lang).into(),
+            group_lines: Vec::new(),
         }
     }
 
-    fn from_status(st: &AgentStatus) -> Self {
+    fn from_status(st: &AgentStatus, groups: &GroupReport) -> Self {
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -83,6 +147,7 @@ impl TrayState {
             st.limited,
             now_ts,
         )
+        .with_groups(&st.language, groups, now_ts)
     }
 
     fn from_values(
@@ -106,12 +171,14 @@ impl TrayState {
                 icon_name: "system-lock-screen".into(),
                 title: "Locked".into(),
                 tooltip: i18n::tooltip_locked(lang).into(),
+                group_lines: Vec::new(),
             },
             "warn" => Self {
                 status: "Active".into(),
                 icon_name: "dialog-warning".into(),
                 title: fmt_remaining(effective),
                 tooltip: i18n::tooltip_warning(lang, &fmt_remaining(effective)),
+                group_lines: Vec::new(),
             },
             _ => {
                 // Older agents don't report `limited`; the server sends a full
@@ -132,9 +199,26 @@ impl TrayState {
                     icon_name: "chronometer".into(),
                     title,
                     tooltip,
+                    group_lines: Vec::new(),
                 }
             }
         }
+    }
+
+    /// Adds the app group lines below the screen-time line while the group
+    /// report is fresh, also when the screen-time status is not: offline the
+    /// agent keeps enforcing group limits. Not when locked: no app is usable then.
+    fn with_groups(mut self, lang: &str, report: &GroupReport, now_ts: u64) -> Self {
+        let fresh = report.updated_at != 0 && now_ts.saturating_sub(report.updated_at) <= GROUP_FRESH_SECS;
+        if !fresh || self.status == "NeedsAttention" {
+            return self;
+        }
+        self.group_lines = report.groups.iter().map(|g| group_line(lang, g)).collect();
+        for line in &self.group_lines {
+            self.tooltip.push('\n');
+            self.tooltip.push_str(line);
+        }
+        self
     }
 
     fn is_active(&self) -> bool {
@@ -156,6 +240,25 @@ fn fmt_remaining(secs: i64) -> String {
     } else {
         format!("{s}s")
     }
+}
+
+/// "Games: 25m left". The agent's remaining time is used as-is: group time
+/// only runs while one of the group's apps is open.
+fn group_line(lang: &str, g: &AppGroup) -> String {
+    if g.blocked {
+        i18n::group_blocked(lang, &g.name)
+    } else if g.remaining_seconds == 0 {
+        i18n::group_time_up(lang, &g.name)
+    } else {
+        i18n::group_remaining(lang, &g.name, &fmt_group_remaining(g.remaining_seconds))
+    }
+}
+
+/// Whole minutes, rounded up so "0m" never shows while time is left.
+fn fmt_group_remaining(secs: u64) -> String {
+    let mins = secs.div_ceil(60);
+    let (h, m) = (mins / 60, mins % 60);
+    if h > 0 { format!("{h}h {m:02}m") } else { format!("{m}m") }
 }
 
 fn read_uid() -> u32 {
@@ -299,8 +402,53 @@ fn separator_item(id: i32) -> OwnedValue {
     item_ov(id, props)
 }
 
+/// Group lines get ids from here on, clear of the fixed items (1, 2, 10-12, 99).
+const GROUP_ITEM_BASE: i32 = 1000;
+
+/// dbusmenu reads `_` as an access-key marker; `__` is a literal underscore.
+fn menu_label(text: &str) -> String {
+    text.replace('_', "__")
+}
+
+struct MenuState {
+    server_url: String,
+    group_lines: Vec<String>,
+    revision: u32,
+}
+
+/// What the menu host has to be told after `MenuState::update`.
+#[derive(Debug, PartialEq)]
+enum MenuChange {
+    Unchanged,
+    /// New `label` of these items; the layout is the same.
+    Labels(Vec<(i32, String)>),
+    /// Items appeared, disappeared or changed state; `revision` was bumped.
+    Layout,
+}
+
+impl MenuState {
+    fn update(&mut self, server_url: String, group_lines: Vec<String>) -> MenuChange {
+        let change = if group_lines.len() != self.group_lines.len()
+            || server_url.is_empty() != self.server_url.is_empty()
+        {
+            self.revision += 1;
+            MenuChange::Layout
+        } else {
+            let labels: Vec<_> = (GROUP_ITEM_BASE..)
+                .zip(self.group_lines.iter().zip(&group_lines))
+                .filter(|(_, (old, new))| old != new)
+                .map(|(id, (_, new))| (id, menu_label(new)))
+                .collect();
+            if labels.is_empty() { MenuChange::Unchanged } else { MenuChange::Labels(labels) }
+        };
+        self.server_url = server_url;
+        self.group_lines = group_lines;
+        change
+    }
+}
+
 struct DbusMenu {
-    server_url: Arc<std::sync::Mutex<String>>,
+    menu: Arc<std::sync::Mutex<MenuState>>,
 }
 
 #[interface(name = "com.canonical.dbusmenu")]
@@ -311,17 +459,24 @@ impl DbusMenu {
         _recursion: i32,
         _props: Vec<String>,
     ) -> (u32, MenuItem) {
-        let has_url = !self.server_url.lock().unwrap().is_empty();
+        let menu = self.menu.lock().unwrap();
         let version_label = concat!("ScreenGuard ", env!("SCREENGUARD_VERSION"));
-        let children = vec![
-            label_item(10, version_label, false),
-            separator_item(11),
-            label_item(1, "Open Admin Page", has_url),
+        let mut children = vec![label_item(10, version_label, false), separator_item(11)];
+        if !menu.group_lines.is_empty() {
+            children.extend(
+                (GROUP_ITEM_BASE..)
+                    .zip(&menu.group_lines)
+                    .map(|(id, line)| label_item(id, &menu_label(line), false)),
+            );
+            children.push(separator_item(12));
+        }
+        children.extend([
+            label_item(1, "Open Admin Page", !menu.server_url.is_empty()),
             separator_item(2),
             label_item(99, "Quit", true),
-        ];
+        ]);
         let root: MenuItem = (0, MenuProps::new(), children);
-        (1u32, root)
+        (menu.revision, root)
     }
 
     fn get_group_properties(
@@ -338,7 +493,7 @@ impl DbusMenu {
         }
         match id {
             1 => {
-                let url = self.server_url.lock().unwrap().clone();
+                let url = self.menu.lock().unwrap().server_url.clone();
                 if !url.is_empty() {
                     let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
                 }
@@ -535,17 +690,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Wait for an Active state before registering with the SNI watcher.
     // GNOME AppIndicator caches the initial status and drops Passive icons.
-    let initial_state = loop {
+    let mut groups = GroupFeed::default();
+    let (initial_state, server_url) = loop {
         if let Ok(st) = fetch_status(&agent, uid).await {
-            let s = TrayState::from_status(&st);
+            groups.poll(&agent, uid).await;
+            let s = TrayState::from_status(&st, &groups.report);
             if s.is_active() {
-                break s;
+                break (s, st.server_url);
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     };
 
-    let server_url = Arc::new(std::sync::Mutex::new(String::new()));
+    let menu = Arc::new(std::sync::Mutex::new(MenuState {
+        server_url,
+        group_lines: initial_state.group_lines.clone(),
+        revision: 1,
+    }));
     let state = Arc::new(Mutex::new(initial_state));
 
     let pid = std::process::id();
@@ -561,7 +722,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     conn.object_server()
         .at(
             "/StatusNotifierItem/Menu",
-            DbusMenu { server_url: server_url.clone() },
+            DbusMenu { menu: menu.clone() },
         )
         .await?;
 
@@ -574,6 +735,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .interface::<_, Sni>("/StatusNotifierItem")
         .await?;
     let emitter = iface_ref.signal_emitter().clone();
+    let menu_emitter = conn
+        .object_server()
+        .interface::<_, DbusMenu>("/StatusNotifierItem/Menu")
+        .await?
+        .signal_emitter()
+        .clone();
 
     // Poll agent every 2 s and push SNI signals on change.
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
@@ -585,8 +752,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(_) => continue,
         };
 
-        let new_state = TrayState::from_status(&st);
-        *server_url.lock().unwrap() = st.server_url;
+        groups.poll(&agent, uid).await;
+        let new_state = TrayState::from_status(&st, &groups.report);
+        let (change, revision) = {
+            let mut m = menu.lock().unwrap();
+            let change = m.update(st.server_url, new_state.group_lines.clone());
+            (change, m.revision)
+        };
+        match change {
+            MenuChange::Unchanged => {}
+            MenuChange::Labels(labels) => {
+                let updated = labels
+                    .into_iter()
+                    .map(|(id, label)| (id, MenuProps::from([("label".to_string(), str_ov(&label))])))
+                    .collect();
+                let _ = DbusMenu::items_properties_updated(&menu_emitter, updated, vec![]).await;
+            }
+            MenuChange::Layout => {
+                let _ = DbusMenu::layout_updated(&menu_emitter, revision, 0).await;
+            }
+        }
         let mut current = state.lock().await;
 
         if new_state != *current {
@@ -692,5 +877,145 @@ mod tests {
     fn localized_tooltip() {
         let s = TrayState::from_values(2 * 3600, "allow", NOW, "de", Some(true), NOW);
         assert_eq!(s.tooltip, "Noch 2h 00m heute");
+    }
+
+    fn group(name: &str, blocked: bool, remaining_seconds: u64) -> AppGroup {
+        AppGroup { name: name.into(), blocked, remaining_seconds }
+    }
+
+    fn report(updated_at: u64, groups: Vec<AppGroup>) -> GroupReport {
+        GroupReport { updated_at, groups }
+    }
+
+    fn groups() -> GroupReport {
+        report(NOW, vec![group("Games", false, 25 * 60), group("Social", true, 0), group("Video", false, 0)])
+    }
+
+    fn with_groups(s: TrayState, report: &GroupReport) -> TrayState {
+        s.with_groups("en", report, NOW)
+    }
+
+    #[test]
+    fn group_lines_in_agent_order() {
+        let s = with_groups(state(3600, "allow", Some(true)), &groups());
+        assert_eq!(
+            s.group_lines,
+            ["Games: 25m left", "Social: not allowed today", "Video: time's up"]
+        );
+    }
+
+    #[test]
+    fn group_lines_follow_screen_time_in_tooltip() {
+        let s = with_groups(state(3600, "allow", Some(true)), &groups());
+        assert_eq!(
+            s.tooltip,
+            "1h 00m remaining today\nGames: 25m left\nSocial: not allowed today\nVideo: time's up"
+        );
+        assert_eq!(s.title, "1h 00m");
+    }
+
+    #[test]
+    fn group_time_rounds_up_to_whole_minutes() {
+        let line = |secs| group_line("en", &group("Games", false, secs));
+        assert_eq!(line(1), "Games: 1m left");
+        assert_eq!(line(60), "Games: 1m left");
+        assert_eq!(line(61), "Games: 2m left");
+        assert_eq!(line(90 * 60), "Games: 1h 30m left");
+    }
+
+    #[test]
+    fn blocked_group_wins_over_remaining_time() {
+        assert_eq!(group_line("en", &group("Games", true, 600)), "Games: not allowed today");
+    }
+
+    #[test]
+    fn no_groups_leaves_tooltip_unchanged() {
+        let s = with_groups(state(3600, "allow", Some(true)), &report(NOW, vec![]));
+        assert_eq!(s.tooltip, "1h 00m remaining today");
+        assert!(s.group_lines.is_empty());
+    }
+
+    #[test]
+    fn warn_state_shows_groups() {
+        let s = with_groups(state(5 * 60, "warn", Some(true)), &groups());
+        assert_eq!(s.group_lines.len(), 3);
+        assert!(s.tooltip.starts_with("Warning — 5m 00s remaining\nGames: 25m left"));
+    }
+
+    #[test]
+    fn fresh_groups_show_while_screen_time_is_passive() {
+        let passive = TrayState::from_values(3600, "allow", NOW - 600, "en", Some(true), NOW);
+        let s = with_groups(passive, &groups());
+        assert!(!s.is_active());
+        assert_eq!(s.group_lines.len(), 3);
+        assert!(s.tooltip.starts_with("Status unavailable\nGames: 25m left"));
+    }
+
+    #[test]
+    fn stale_or_missing_group_report_is_hidden() {
+        let active = || state(3600, "allow", Some(true));
+        let mut stale = groups();
+        stale.updated_at = NOW - GROUP_FRESH_SECS - 1;
+        let s = with_groups(active(), &stale);
+        assert!(s.group_lines.is_empty());
+        assert_eq!(s.tooltip, "1h 00m remaining today");
+        let mut recent = groups();
+        recent.updated_at = NOW - GROUP_FRESH_SECS;
+        assert_eq!(with_groups(active(), &recent).group_lines.len(), 3);
+        assert!(with_groups(active(), &GroupReport::default()).group_lines.is_empty());
+    }
+
+    #[test]
+    fn locked_hides_groups() {
+        let locked = with_groups(state(0, "lock", Some(true)), &groups());
+        assert!(locked.group_lines.is_empty());
+        assert_eq!(locked.tooltip, "Screen time limit reached");
+    }
+
+    #[test]
+    fn localized_group_lines() {
+        let s = TrayState::from_values(2 * 3600, "allow", NOW, "hu", Some(true), NOW).with_groups(
+            "hu",
+            &report(NOW, vec![group("Játékok", false, 25 * 60), group("Közösségi", true, 0)]),
+            NOW,
+        );
+        assert_eq!(s.tooltip, "Ma még 2h 00m maradt\nJátékok: még 25m\nKözösségi: ma nem engedélyezett");
+    }
+
+    #[test]
+    fn menu_label_escapes_underscores() {
+        assert_eq!(menu_label("my_games: 5m left"), "my__games: 5m left");
+    }
+
+    fn menu(server_url: &str, group_lines: &[&str]) -> MenuState {
+        MenuState {
+            server_url: server_url.into(),
+            group_lines: lines(group_lines),
+            revision: 1,
+        }
+    }
+
+    fn lines(l: &[&str]) -> Vec<String> {
+        l.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn changed_group_text_updates_labels_only() {
+        let mut m = menu("http://s", &["A_1: 5m left", "B: 3m left"]);
+        let change = m.update("http://s".into(), lines(&["A_1: 4m left", "B: 3m left"]));
+        assert_eq!(change, MenuChange::Labels(vec![(GROUP_ITEM_BASE, "A__1: 4m left".into())]));
+        assert_eq!(m.revision, 1);
+        assert_eq!(m.update("http://s".into(), lines(&["A_1: 4m left", "B: 3m left"])), MenuChange::Unchanged);
+    }
+
+    #[test]
+    fn added_group_or_admin_link_change_updates_layout() {
+        let mut m = menu("http://s", &["A: 5m left"]);
+        assert_eq!(m.update("http://s".into(), lines(&["A: 5m left", "B: 1m left"])), MenuChange::Layout);
+        assert_eq!(m.revision, 2);
+        assert_eq!(m.update(String::new(), lines(&["A: 5m left", "B: 1m left"])), MenuChange::Layout);
+        assert_eq!(m.revision, 3);
+        assert_eq!(m.update(String::new(), vec![]), MenuChange::Layout);
+        assert_eq!(m.revision, 4);
     }
 }

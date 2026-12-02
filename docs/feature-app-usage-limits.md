@@ -173,6 +173,7 @@ double-count (server upserts with the reported total).
 | Session active/idle/locked detection | `crates/agent/src/dbus.rs` (`SessionUsageState`) |
 | Agent local DB + migrations | `crates/agent/src/db.rs` |
 | Agent loops / enforcement | `crates/agent/src/main.rs`, `heartbeat.rs`, `enforcement.rs` |
+| Tray ↔ agent status (D-Bus `org.screenguard.Agent1`) | `crates/agent/src/status_dbus.rs`, `crates/tray/src/main.rs` |
 | Agent notifications (as user) | `crates/agent/src/dbus.rs` (`--notify` self-spawn), `i18n.rs` |
 | Wire messages | `crates/common/src/messages.rs`, `crates/common/src/models.rs` |
 | Server WS handling | `crates/server/src/ws.rs` |
@@ -1002,6 +1003,10 @@ started from a terminal counts as the terminal — block the terminal (a group w
   group, e.g. "YouTube") — separate design doc first.
 - [ ] **3.4 Allow-list mode** — superseded by 2E (new-app approval).
 - [ ] **3.5 Weekly limits** for groups (in addition to per-day).
+- [x] **3.6 Group limits in the tray:** `screenguard-tray` lists each limited
+  group's time left today in its tooltip and menu, read from the agent's
+  `AppGroups(u) → (t updated_at, a(sbt))` D-Bus method (name, not allowed
+  today, remaining seconds).
 
 ---
 
@@ -1057,6 +1062,9 @@ started from a terminal counts as the terminal — block the terminal (a group w
 | 2026-10-20 | No regex match rules in Phase 2 | Keep it simple; ids, prefixes, categories and exclusions cover the known needs |
 | 2026-10-20 | New-app approval = approval at first launch (2E), not install blocking | System installs already need an admin; user-level installs (Flatpak --user, Steam, AppImage) can't be blocked at install, but can at launch |
 | 2026-10-20 | `session.slice` isn't excluded, only `background.slice` and non-`app-` user services | uwsm compositor keybinding launches without `uwsm app` stay in the compositor's unit |
+| 2026-12-02 | Group status for the tray is a new `AppGroups` method, not more fields on `Status2`; the tray treats `UnknownMethod` as no groups and asks again only every 5 minutes | Old trays keep calling `Status`/`Status2` unchanged; new trays keep working with old agents |
+| 2026-12-02 | `AppGroups` reports "not allowed today" as a bool, not the limit | The base limit ignores extra time, so a number would mislead; the tray only needs blocked or not |
+| 2026-12-02 | Group lines have their own freshness (`updated_at`, 30 s) and show even when the screen-time status is stale, but not while locked | Offline only screen-time status goes stale; the agent keeps enforcing group limits. Locked: no app is usable |
 
 ---
 
