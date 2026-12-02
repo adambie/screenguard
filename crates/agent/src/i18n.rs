@@ -19,6 +19,7 @@ pub fn notif_parent_lock_title(lang: &str) -> &'static str {
         "de" => "Von einem Elternteil gesperrt",
         "pt" => "Bloqueado por um encarregado",
         "pl" => "Zablokowane przez rodzica",
+        "hu" => "Szülői zárolás",
         _    => "Locked by a parent",
     }
 }
