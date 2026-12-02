@@ -14,6 +14,7 @@ mod heartbeat;
 mod i18n;
 mod nftables;
 mod pairing;
+mod proc_events;
 mod session_kill;
 mod status_dbus;
 mod users;

@@ -10,7 +10,7 @@ use common::protocol::WssMessage;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 use crate::db::{AgentMode, Db};
 use crate::dbus::{SessionEvent, SessionUsageState, uid_counts_usage};
@@ -71,6 +71,22 @@ fn advance_usage_timer(since: Instant, counted_secs: u32, interval: Duration) ->
     }
 }
 
+/// Remaining time per limited group on `date`, from this machine's group time,
+/// the last known time on other computers and the cached limits.
+fn group_status_now(db: &Db, users: &[TrackedUser], date: NaiveDate) -> HashMap<u32, Vec<crate::app_limits::GroupStatus>> {
+    let today = date.to_string();
+    let weekday = date.weekday().num_days_from_monday() as u8;
+    users
+        .iter()
+        .map(|u| {
+            let local = db.get_group_usage(u.uid, &today).unwrap_or_default();
+            let elsewhere = db.get_group_elsewhere(u.uid, &today).unwrap_or_default();
+            let adjustments: HashMap<String, i32> = u.groups.iter().map(|g| (g.id.clone(), g.adjustment_today)).collect();
+            (u.uid, crate::app_limits::group_status(&u.groups, weekday, &local, &elsewhere, &adjustments, &u.language))
+        })
+        .collect()
+}
+
 pub struct HeartbeatLoop {
     db: Arc<Mutex<Db>>,
     outbound_tx: mpsc::Sender<common::protocol::WssMessage>,
@@ -91,12 +107,21 @@ pub struct HeartbeatLoop {
     cloud_account: Option<String>,
     /// Per-app usage (#27); `None` without cgroup v2.
     app_tracker: Option<AppTracker>,
-    /// Remaining time per limited app group, per uid, as of the last app tick.
+    /// Remaining time per limited app group, per uid, as of the last app tick
+    /// or enforcement pass.
     group_status: HashMap<u32, Vec<crate::app_limits::GroupStatus>>,
+    /// When each (uid, group) was first seen with no time left, on the `/proc`
+    /// start-time clock: apps started later are closed without a warning.
+    exhausted_since: HashMap<(u32, String), u64>,
+    /// Managed users as of the last app tick, reused by passes between ticks.
+    last_users: Vec<TrackedUser>,
     /// App-group warning thresholds already shown today: uid → group → thresholds.
     group_warned: HashMap<u32, HashMap<String, HashSet<u32>>>,
     /// Closes apps of groups that are out of time or blocked, and unapproved apps.
     closer: crate::app_enforce::Closer,
+    /// Children whose app starts are checked at once (new-app approval on, or
+    /// a group out of time): read by the process-start listener.
+    exec_watch: watch::Sender<HashSet<u32>>,
     /// Apps already requested from the parents on this connection.
     requested: HashSet<(u32, String)>,
     /// Requests without a parent's decision yet: re-sent on every reconnect (a
@@ -142,8 +167,11 @@ impl HeartbeatLoop {
             cloud_account,
             app_tracker: (app_tracking && crate::app_scan::supported()).then(AppTracker::new),
             group_status: HashMap::new(),
+            exhausted_since: HashMap::new(),
+            last_users: Vec::new(),
             group_warned: HashMap::new(),
             closer: crate::app_enforce::Closer::new(),
+            exec_watch: watch::channel(HashSet::new()).0,
             requested: HashSet::new(),
             outstanding_requests: HashMap::new(),
             app_names: HashMap::new(),
@@ -174,6 +202,8 @@ impl HeartbeatLoop {
         let mut app_scan_ticker = tokio::time::interval(APP_SCAN_INTERVAL);
         app_scan_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut app_ticks: u64 = 0;
+        let mut exec = self.app_tracker.as_ref().and_then(|_| crate::proc_events::listen(self.exec_watch.subscribe()));
+        let mut exec_batch = crate::proc_events::ExecBatch::default();
         let mut last_date: NaiveDate = Local::now().date_naive();
 
         let mut active_since: HashMap<u32, Option<Instant>> = HashMap::new();
@@ -184,6 +214,7 @@ impl HeartbeatLoop {
         };
 
         loop {
+            let exec_due = exec_batch.due();
             tokio::select! {
                 Some(event) = self.connection_rx.recv() => {
                     self.handle_connection_event(event).await?;
@@ -232,7 +263,10 @@ impl HeartbeatLoop {
                 }
 
                 _ = app_scan_ticker.tick(), if self.app_tracker.is_some() => {
-                    self.track_app_usage(&session_states).await;
+                    // this scan covers any pending process starts
+                    let execd = exec_batch.take();
+                    let lost = exec.as_ref().is_some_and(crate::proc_events::ExecEvents::take_lost);
+                    self.track_app_usage(&session_states, &execd, lost).await;
                     app_ticks += 1;
                     if app_ticks.is_multiple_of(APP_SYNC_EVERY_TICKS) {
                         let online = self.db.lock().await.get_agent_mode().ok() == Some(AgentMode::Online);
@@ -241,62 +275,137 @@ impl HeartbeatLoop {
                         }
                     }
                 }
+
+                wake = async { exec.as_mut()?.rx.recv().await }, if exec.is_some() => match wake {
+                    Some(w) => exec_batch.add(Instant::now(), w),
+                    None => exec = None,
+                },
+
+                _ = tokio::time::sleep_until(exec_due.unwrap_or_else(Instant::now).into()), if exec_due.is_some() => {
+                    let execd = exec_batch.take();
+                    let lost = exec.as_ref().is_some_and(crate::proc_events::ExecEvents::take_lost);
+                    self.enforce_apps_now(&execd, lost).await;
+                }
             }
         }
     }
 
-    /// One per-app usage tick: scan, identify, add seconds to today's rows.
-    /// Errors are logged and never stop the heartbeat loop.
-    async fn track_app_usage(&mut self, session_states: &SessionStates) {
-        let Some(tracker) = self.app_tracker.as_mut() else { return };
+    /// Managed users with what the app tracker and enforcement need.
+    async fn tracked_users(&self, session_states: &SessionStates) -> Vec<TrackedUser> {
         // Users this agent has locked (time is up) never count — see `send_heartbeat` (#30).
         let locked = self.locked_uids.lock().await.clone();
-        let users: Vec<TrackedUser> = {
-            let db = self.db.lock().await;
-            let homes = home_dirs();
-            db.get_managed_uids()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|uid| {
-                    Some(TrackedUser {
-                        uid,
-                        home: homes.get(&uid)?.clone(),
-                        language: db.get_cached_enforcement(uid).map(|e| e.language).unwrap_or_else(|_| "en".into()),
-                        counting: uid_is_counting(session_states, uid) && !locked.contains(&uid),
-                        groups: db.get_cached_app_groups(uid).unwrap_or_default(),
-                        approval: db.get_cached_app_approval(uid).unwrap_or_default(),
-                    })
+        let db = self.db.lock().await;
+        let homes = home_dirs();
+        db.get_managed_uids()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|uid| {
+                Some(TrackedUser {
+                    uid,
+                    home: homes.get(&uid)?.clone(),
+                    language: db.get_cached_enforcement(uid).map(|e| e.language).unwrap_or_else(|_| "en".into()),
+                    counting: uid_is_counting(session_states, uid) && !locked.contains(&uid),
+                    groups: db.get_cached_app_groups(uid).unwrap_or_default(),
+                    approval: db.get_cached_app_approval(uid).unwrap_or_default(),
                 })
-                .collect()
-        };
+            })
+            .collect()
+    }
+
+    /// One per-app usage tick: scan, identify, add seconds to today's rows.
+    /// `execd` ran `exec` since the last scan; `lost`: process-start events were
+    /// lost, so every identity is read again. Errors are logged and never stop
+    /// the heartbeat loop.
+    async fn track_app_usage(&mut self, session_states: &SessionStates, execd: &HashSet<u32>, lost: bool) {
+        let users = self.tracked_users(session_states).await;
+        let Some(tracker) = self.app_tracker.as_mut() else { return };
+        if lost { tracker.forget_all() } else { tracker.forget(execd) }
         // ~2-6 ms of /proc reads (Phase 0, step 0.6): fine inline every 5 s.
         let result = tracker.tick(Instant::now(), &users);
-        let today = Local::now().date_naive().to_string();
-        self.store_app_usage(&result, &today).await;
+        let date = Local::now().date_naive();
+        self.store_app_usage(&result, &date.to_string()).await;
         let in_use: HashMap<u32, HashSet<String>> = result.add_groups.iter().fold(HashMap::new(), |mut m, (uid, g, _)| {
             m.entry(*uid).or_default().insert(g.clone());
             m
         });
-        self.update_group_status(&users, &today, &in_use).await;
+        self.update_group_status(&users, date, &in_use).await;
+        self.update_exec_watch(&users);
+        // enforcement runs even when nothing was counted (screen locked, idle)
+        self.close_apps_over_limit(&users, &result).await;
+        self.last_users = users;
+    }
+
+    /// Enforcement right after process starts, between ticks: scans without
+    /// counting time. Limits, extra time and approvals are read fresh (a parent
+    /// may just have changed them, or the day may have turned); homes and
+    /// languages come from the last tick.
+    async fn enforce_apps_now(&mut self, execd: &HashSet<u32>, lost: bool) {
+        if self.last_users.is_empty() {
+            return;
+        }
+        let mut users = std::mem::take(&mut self.last_users);
+        {
+            let db = self.db.lock().await;
+            for u in &mut users {
+                u.groups = db.get_cached_app_groups(u.uid).unwrap_or_default();
+                u.approval = db.get_cached_app_approval(u.uid).unwrap_or_default();
+            }
+            self.group_status = group_status_now(&db, &users, Local::now().date_naive());
+        }
+        self.track_exhaustion();
+        self.update_exec_watch(&users);
+        if let Some(tracker) = self.app_tracker.as_mut() {
+            if lost { tracker.forget_all() } else { tracker.forget(execd) }
+            let result = tracker.scan(&users);
+            self.close_apps_over_limit(&users, &result).await;
+        }
+        self.last_users = users;
+    }
+
+    /// Children whose app starts need a check right away: new-app approval on,
+    /// or a group out of time.
+    fn update_exec_watch(&self, users: &[TrackedUser]) {
+        let watched: HashSet<u32> = users
+            .iter()
+            .filter(|u| u.approval.is_some() || self.group_status.get(&u.uid).is_some_and(|s| s.iter().any(|g| g.exhausted())))
+            .map(|u| u.uid)
+            .collect();
+        self.exec_watch.send_replace(watched);
+    }
+
+    /// Keeps `exhausted_since` in step with `group_status`.
+    fn track_exhaustion(&mut self) {
+        let now = crate::app_scan::now_ticks();
+        let mut since = HashMap::new();
+        for (uid, groups) in &self.group_status {
+            for g in groups.iter().filter(|g| g.exhausted()) {
+                let key = (*uid, g.group_id.clone());
+                let at = self.exhausted_since.get(&key).copied().unwrap_or_else(|| {
+                    tracing::info!("uid={uid}: app group '{}' has no time left today", g.name);
+                    now
+                });
+                since.insert(key, at);
+            }
+        }
+        self.exhausted_since = since;
+    }
+
+    /// Closes apps whose group has no time left today (or is blocked), and apps
+    /// not approved yet.
+    async fn close_apps_over_limit(&mut self, users: &[TrackedUser], result: &crate::app_usage::TickResult) {
+        use crate::app_enforce::Reason;
         for ((uid, app), shown) in &result.names {
             self.app_names.insert((*uid, app.to_string()), shown.name.clone());
         }
-        // enforcement runs even when nothing was counted (screen locked, idle)
-        self.close_apps_over_limit(&users, &result).await;
-    }
-
-    /// Closes apps whose group has no time left today (or is blocked).
-    async fn close_apps_over_limit(&mut self, users: &[TrackedUser], result: &crate::app_usage::TickResult) {
-        use crate::app_enforce::Reason;
         let managed: HashSet<u32> = users.iter().map(|u| u.uid).collect();
         let groups: HashMap<u32, Vec<common::models::AppGroupConfig>> = users.iter().map(|u| (u.uid, u.groups.clone())).collect();
         let approval: HashMap<u32, common::models::AppApprovalConfig> =
             users.iter().filter_map(|u| Some((u.uid, u.approval.clone()?))).collect();
-        let targets = crate::app_enforce::targets(&result.procs, &self.group_status, &groups, &approval, &result.names, &managed);
+        let targets = crate::app_enforce::targets(&result.procs, &self.group_status, &self.exhausted_since, &groups, &approval, &result.names, &managed);
 
         // ask the parents, once per app per connection (the server ignores repeats);
         // while offline, queue the request for the reconnect
-        let online = self.db.lock().await.get_agent_mode().ok() == Some(AgentMode::Online);
+        let mut online = None;
         for t in targets.iter().filter(|t| t.reason == Reason::NeedsApproval) {
             if !self.requested.insert((t.uid, t.key.clone())) {
                 continue;
@@ -312,7 +421,10 @@ impl HeartbeatLoop {
             if self.outstanding_requests.len() < MAX_OUTSTANDING_REQUESTS {
                 self.outstanding_requests.insert((t.uid, t.key.clone()), req.clone());
             }
-            if online && let Err(e) = ws_client::send(&self.outbound_tx, common::messages::MSG_APP_REQUEST, &req).await {
+            if online.is_none() {
+                online = Some(self.db.lock().await.get_agent_mode().ok() == Some(AgentMode::Online));
+            }
+            if online == Some(true) && let Err(e) = ws_client::send(&self.outbound_tx, common::messages::MSG_APP_REQUEST, &req).await {
                 tracing::warn!("Sending app request failed: {e}");
                 self.requested.remove(&(t.uid, t.key.clone()));
             }
@@ -334,7 +446,7 @@ impl HeartbeatLoop {
                     crate::i18n::notif_group_time_up_title(lang, &n.group_name),
                     crate::i18n::notif_app_closing_body(lang, &n.app_name, n.closes_in),
                 ),
-                Reason::Limit => {
+                Reason::Limit | Reason::StartedOverLimit => {
                     (crate::i18n::notif_group_time_up_title(lang, &n.group_name), crate::i18n::notif_app_closed_body(lang, &n.app_name))
                 }
             };
@@ -371,28 +483,16 @@ impl HeartbeatLoop {
         }
     }
 
-    /// Recomputes remaining time per limited group from this machine's group
-    /// time, the last known time on other computers and the cached limits.
-    async fn update_group_status(&mut self, users: &[TrackedUser], today: &str, in_use: &HashMap<u32, HashSet<String>>) {
-        let weekday = Local::now().weekday().num_days_from_monday() as u8;
+    /// Recomputes remaining time per limited group and shows due warnings.
+    async fn update_group_status(&mut self, users: &[TrackedUser], date: NaiveDate, in_use: &HashMap<u32, HashSet<String>>) {
         let db = self.db.lock().await;
-        let mut status = HashMap::new();
+        let status = group_status_now(&db, users, date);
         let no_groups = HashSet::new();
         for u in users {
-            let local = db.get_group_usage(u.uid, today).unwrap_or_default();
-            let elsewhere = db.get_group_elsewhere(u.uid, today).unwrap_or_default();
-            let adjustments: HashMap<String, i32> = u.groups.iter().map(|g| (g.id.clone(), g.adjustment_today)).collect();
-            let s = crate::app_limits::group_status(&u.groups, weekday, &local, &elsewhere, &adjustments, &u.language);
-            let before = self.group_status.get(&u.uid);
-            for g in s.iter().filter(|g| g.exhausted()) {
-                let was = before.and_then(|b| b.iter().find(|o| o.group_id == g.group_id)).is_some_and(|o| o.exhausted());
-                if !was {
-                    tracing::info!("uid={}: app group '{}' has no time left today", u.uid, g.name);
-                }
-            }
+            let Some(s) = status.get(&u.uid) else { continue };
             let thresholds = db.get_cached_enforcement(u.uid).map(|e| e.warning_thresholds).unwrap_or_default();
             let warned = self.group_warned.entry(u.uid).or_default();
-            for (group_id, left) in crate::app_limits::due_warnings(&s, in_use.get(&u.uid).unwrap_or(&no_groups), &thresholds, warned) {
+            for (group_id, left) in crate::app_limits::due_warnings(s, in_use.get(&u.uid).unwrap_or(&no_groups), &thresholds, warned) {
                 let Some(g) = s.iter().find(|g| g.group_id == group_id) else { continue };
                 tracing::info!("uid={}: app group '{}' — {left}m left", u.uid, g.name);
                 let (uid, title, body) = (u.uid, g.name.clone(), crate::i18n::notif_group_warning_body(&u.language, left));
@@ -402,9 +502,10 @@ impl HeartbeatLoop {
                     }
                 });
             }
-            status.insert(u.uid, s);
         }
+        drop(db);
         self.group_status = status;
+        self.track_exhaustion();
     }
 
     async fn handle_connection_event(&mut self, event: ConnectionEvent) -> Result<()> {

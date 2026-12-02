@@ -62,7 +62,7 @@ Time windows are entered in the installation's time zone (Settings → Timezone)
 
 ## App usage
 
-Every 5 seconds the agent looks at the child's running processes and works out which app each belongs to — from the systemd unit the desktop starts apps in, the launch information GTK/GNOME-style desktops leave behind, or the process tree — and matches it to the app's menu entry. It is designed for any desktop with cgroup v2 (every current distribution) and has been tested on KDE Plasma and Hyprland; GNOME, Cinnamon, XFCE and others are covered by tests of their documented behaviour.
+Every 5 seconds the agent looks at the child's running processes and works out which app each belongs to — from the systemd unit the desktop starts apps in, the launch information GTK/GNOME-style desktops leave behind, or the process tree — and matches it to the app's menu entry. It is designed for any desktop with cgroup v2 (every current distribution) and has been tested on KDE Plasma and Hyprland; GNOME, Cinnamon, XFCE and others are covered by tests of their documented behaviour. While one of the child's groups is out of time or **Block new apps** is on, the kernel also tells the agent whenever one of the child's programs starts (the proc connector), and the agent checks it within a fraction of a second instead of waiting for the next 5-second look; where the kernel doesn't offer this (some containers), the 5-second look still closes the app, just later.
 
 What counts:
 
@@ -79,7 +79,7 @@ The agent keeps 35 days of app usage locally and sends day totals once a minute.
 
 Each app is in at most one group. An app placed in a group by hand stays there; otherwise the first group whose rules match takes it (the ready-made groups use menu categories, Steam and Minecraft). Group time is counted once while any app of the group is open, across all the child's computers, and also counts toward the daily screen-time limit.
 
-When a group's time runs out the child gets warnings, then "*Dota 2 will close in 10 seconds*", and the app is closed: it is asked to quit (SIGTERM to its main process, as at logout — browsers may offer to restore the session next time) and forced after 10 more seconds if it doesn't. Starting it again closes it right away. On a blocked day, and for apps in **Blocked**, the app is closed at once. Only the app's own processes are closed — never other apps, the desktop, or other users' programs.
+When a group's time runs out the child gets warnings, then "*Dota 2 will close in 10 seconds*", and the app is closed: it is asked to quit (SIGTERM to its main process, as at logout — browsers may offer to restore the session next time) and forced after 10 more seconds if it doesn't. An app of that group started after its time ran out — including a relaunch — is closed as soon as it starts, without the countdown; the agent compares the app's start time with when it saw the time run out, so after an agent restart apps already open still get the warning. On a blocked day, and for apps in **Blocked**, the app is closed at once. Only the app's own processes are closed — never other apps, the desktop, or other users' programs.
 
 ## Blocking new apps
 
