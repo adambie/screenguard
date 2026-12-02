@@ -39,8 +39,10 @@ pub struct RunningProc {
 /// Why an app gets closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
-    /// Its group used up today's time: warn, then close.
+    /// Its group ran out of time while the app was running: warn, then close.
     Limit,
+    /// Started after its group ran out of time today: close at once.
+    StartedOverLimit,
     /// Its group is blocked today (0 minutes): close at once.
     Blocked,
     /// New-app approval: not approved yet — close at once and ask the parents.
@@ -72,26 +74,33 @@ pub struct Target {
 }
 
 /// Processes to close: apps not approved (when new-app approval is on), and apps
-/// in a group that is exhausted or blocked today.
+/// in a group that is exhausted or blocked today. `exhausted_since` holds, per
+/// (uid, group), when the agent first saw the group with no time left, on the
+/// `start_ticks` clock.
 pub fn targets(
     procs: &[RunningProc],
     status: &HashMap<u32, Vec<GroupStatus>>,
+    exhausted_since: &HashMap<(u32, String), u64>,
     groups: &HashMap<u32, Vec<AppGroupConfig>>,
     approval: &HashMap<u32, AppApprovalConfig>,
     names: &HashMap<(u32, AppId), Shown>,
     managed: &HashSet<u32>,
 ) -> Vec<Target> {
+    let own = |s: &str| s.contains("screenguard");
+    let eligible = |p: &&RunningProc| {
+        // (a) a managed child's process, never root or a system account,
+        // and never ScreenGuard itself
+        p.uid >= 1000 && managed.contains(&p.uid) && !own(&p.comm) && !p.exe.as_deref().is_some_and(own)
+    };
+    // an app counts as started after its group ran out only if none of its
+    // processes is older: helpers an already running app starts later don't count
+    let mut first_start: HashMap<(u32, &AppId), u64> = HashMap::new();
+    for p in procs.iter().filter(eligible) {
+        let s = first_start.entry((p.uid, &p.app_id)).or_insert(p.start_ticks);
+        *s = (*s).min(p.start_ticks);
+    }
     let mut out = Vec::new();
-    for p in procs {
-        // (a) a managed child's process, never root or a system account
-        if p.uid < 1000 || !managed.contains(&p.uid) {
-            continue;
-        }
-        // never ScreenGuard itself
-        let own = |s: &str| s.contains("screenguard");
-        if own(&p.comm) || p.exe.as_deref().is_some_and(own) {
-            continue;
-        }
+    for p in procs.iter().filter(eligible) {
         let shown = names.get(&(p.uid, p.app_id.clone()));
         let app_name = shown.map_or(p.app_id.name.clone(), |s| s.name.clone());
         let id = p.app_id.to_string();
@@ -110,6 +119,13 @@ pub fn targets(
         let group = common::apps::assign_group(&order, &p.app_id.to_string(), cats);
         let hit = st.iter().filter(|s| s.exhausted()).find(|s| Some(s.group_id.as_str()) == group);
         if let Some(s) = hit {
+            let reason = if s.blocked() {
+                Reason::Blocked
+            } else if exhausted_since.get(&(p.uid, s.group_id.clone())).is_some_and(|at| first_start[&(p.uid, &p.app_id)] > *at) {
+                Reason::StartedOverLimit
+            } else {
+                Reason::Limit
+            };
             out.push(Target {
                 pid: p.pid,
                 start_ticks: p.start_ticks,
@@ -119,7 +135,7 @@ pub fn targets(
                 key: s.group_id.clone(),
                 group_name: s.name.clone(),
                 app_name,
-                reason: if s.blocked() { Reason::Blocked } else { Reason::Limit },
+                reason,
             });
         }
     }
@@ -174,7 +190,9 @@ impl Closer {
     }
 
     /// Advances every target one step: warn → (grace) → SIGTERM → (grace) → SIGKILL.
-    /// Blocked groups and relaunches skip the warning delay. Targets that are gone
+    /// Only apps that were already running when their group ran out
+    /// (`Reason::Limit`) get the warning delay, and not when relaunched (the
+    /// child was told about the group in an earlier pass). Targets that are gone
     /// (exited, or the group got more time) are forgotten.
     pub fn enforce(&mut self, now: Instant, targets: &[Target], sig: &dyn Signals) -> Vec<Notice> {
         let wanted: HashSet<(u32, u64)> = targets.iter().map(|t| (t.pid, t.start_ticks)).collect();
@@ -182,6 +200,9 @@ impl Closer {
         self.told.retain(|_, at| now.duration_since(*at) < RELAUNCH_WINDOW * 10);
 
         let mut notices = Vec::new();
+        // (told key, closes at once) noticed in this pass: one notice each, and
+        // only earlier passes make a target a relaunch
+        let mut told_now: HashSet<((u32, String), bool)> = HashSet::new();
         for t in targets {
             let key = (t.pid, t.start_ticks);
             if !sig.alive(t.pid, t.start_ticks) {
@@ -193,8 +214,7 @@ impl Closer {
             match self.stage.get(&key).copied() {
                 None => {
                     let immediate = t.reason.immediate() || recently_told;
-                    if !recently_told {
-                        self.told.insert(told_key, now);
+                    if !recently_told && told_now.insert((told_key, immediate)) {
                         notices.push(Notice {
                             uid: t.uid,
                             app_id: t.app_id.clone(),
@@ -227,6 +247,9 @@ impl Closer {
                 }
                 _ => {}
             }
+        }
+        for (k, _) in told_now {
+            self.told.insert(k, now);
         }
         notices
     }
@@ -307,30 +330,30 @@ mod tests {
         ];
         let none = HashMap::new();
         let (st, gs, names) = setup(0, 60);
-        let t = targets(&procs, &st, &gs, &none, &names, &managed);
+        let t = targets(&procs, &st, &HashMap::new(), &gs, &none, &names, &managed);
         assert_eq!(t.iter().map(|t| t.pid).collect::<Vec<_>>(), vec![10, 11]);
         assert_eq!((t[0].app_name.as_str(), t[0].group_name.as_str(), t[0].reason), ("SuperTux", "Games", Reason::Limit));
         // time left: nothing to close
         let (st, gs, names) = setup(300, 60);
-        assert!(targets(&procs, &st, &gs, &none, &names, &managed).is_empty());
+        assert!(targets(&procs, &st, &HashMap::new(), &gs, &none, &names, &managed).is_empty());
         // blocked day
         let (st, gs, names) = setup(0, 0);
-        assert_eq!(targets(&procs, &st, &gs, &none, &names, &managed)[0].reason, Reason::Blocked);
+        assert_eq!(targets(&procs, &st, &HashMap::new(), &gs, &none, &names, &managed)[0].reason, Reason::Blocked);
 
         // new-app approval: everything not approved, even with time left; denied is distinct
         let (st, gs, names) = setup(300, 60);
         let approval: HashMap<u32, AppApprovalConfig> =
             [(1001, AppApprovalConfig { approved: vec!["desktop:firefox".into()], denied: vec!["steam:570".into()] })].into();
-        let t = targets(&procs, &st, &gs, &approval, &names, &managed);
+        let t = targets(&procs, &st, &HashMap::new(), &gs, &approval, &names, &managed);
         let r: Vec<(u32, Reason)> = t.iter().map(|t| (t.pid, t.reason)).collect();
         assert_eq!(r, vec![(10, Reason::NeedsApproval), (11, Reason::Denied)]); // firefox approved; others untouched
 
         // autostarted apps are not asked about (only group limits apply to them)
         let mut auto = proc_(16, 1001, "desktop:supertux", "supertux2");
         auto.autostart = true;
-        assert!(targets(&[auto.clone()], &st, &gs, &approval, &names, &managed).is_empty());
+        assert!(targets(&[auto.clone()], &st, &HashMap::new(), &gs, &approval, &names, &managed).is_empty());
         let (st0, gs0, names0) = setup(0, 60);
-        assert_eq!(targets(&[auto], &st0, &gs0, &none, &names0, &managed)[0].reason, Reason::Limit);
+        assert_eq!(targets(&[auto], &st0, &HashMap::new(), &gs0, &none, &names0, &managed)[0].reason, Reason::Limit);
     }
 
     #[test]
@@ -343,7 +366,7 @@ mod tests {
         helper.ppid = 10;
         let mut helper2 = proc_(12, 1001, "desktop:supertux", "supertux2");
         helper2.ppid = 11;
-        let t = targets(&[main, helper, helper2], &st, &gs, &HashMap::new(), &names, &managed);
+        let t = targets(&[main, helper, helper2], &st, &HashMap::new(), &gs, &HashMap::new(), &names, &managed);
         assert_eq!(t.iter().map(|t| (t.pid, t.top)).collect::<Vec<_>>(), vec![(10, true), (11, false), (12, false)]);
 
         // the helpers ignore nothing here, but only pid 10 is signalled; after the
@@ -438,6 +461,41 @@ mod tests {
         c.enforce(t0 + Duration::from_secs(5), &[], &sig); // the parent added time
         c.enforce(t0 + Duration::from_secs(15), &[], &sig);
         assert!(sig.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn apps_started_after_the_group_ran_out_close_at_once() {
+        let managed: HashSet<u32> = [1001].into();
+        let none = HashMap::new();
+        let (st, gs, names) = setup(0, 60);
+        // the agent saw the group run out at tick 500
+        let since: HashMap<(u32, String), u64> = [((1001, "games".to_string()), 500)].into();
+        let running = proc_(10, 1001, "desktop:supertux", "supertux2"); // started at 110
+        let mut helper = proc_(11, 1001, "desktop:supertux", "supertux2");
+        (helper.ppid, helper.start_ticks) = (10, 600); // started later by the running game
+        let mut fresh = proc_(12, 1001, "steam:570", "dota2");
+        fresh.start_ticks = 650;
+        let t = targets(&[running, helper, fresh.clone()], &st, &since, &gs, &none, &names, &managed);
+        let r: Vec<(u32, Reason, bool)> = t.iter().map(|t| (t.pid, t.reason, t.top)).collect();
+        assert_eq!(r, vec![(10, Reason::Limit, true), (11, Reason::Limit, false), (12, Reason::StartedOverLimit, true)]);
+
+        // the whole batch in one pass, in either order: the running game is only
+        // warned, the new one is closed at once, one notice for each
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let batch: Vec<Target> = order.iter().map(|&i| t[i].clone()).collect();
+            let sig = FakeSignals::default();
+            let mut n = Closer::new().enforce(Instant::now(), &batch, &sig);
+            n.sort_by_key(|n| n.closes_in);
+            let got: Vec<(Reason, u64)> = n.iter().map(|n| (n.reason, n.closes_in)).collect();
+            assert_eq!(got, vec![(Reason::StartedOverLimit, 0), (Reason::Limit, GRACE.as_secs())], "order {order:?}");
+            assert_eq!(*sig.log.borrow(), vec![("term", 12)], "order {order:?}");
+        }
+
+        // not seen running out yet (the agent just started): warn first
+        assert_eq!(targets(&[fresh.clone()], &st, &HashMap::new(), &gs, &none, &names, &managed)[0].reason, Reason::Limit);
+        // a blocked day stays immediate either way
+        let (st0, gs0, names0) = setup(0, 0);
+        assert_eq!(targets(&[fresh], &st0, &since, &gs0, &none, &names0, &managed)[0].reason, Reason::Blocked);
     }
 
     /// Real processes: only the target dies, one that ignores SIGTERM is killed.

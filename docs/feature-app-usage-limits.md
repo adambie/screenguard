@@ -140,8 +140,9 @@ double-count (server upserts with the reported total).
 2. At 0: SIGTERM all processes of the matched app(s), wait a grace period (~10 s),
    then write `1` to the scope's `cgroup.kill` (kills launcher + children atomically).
    Fallback without a scope: SIGKILL the matched process tree.
-3. Relaunch: the scan loop sees it again within one tick → kill again + notify
-   "<group> time is up for today".
+3. Relaunch, or a start after the time is up: the kernel's process-start event
+   triggers a check within ~0.2 s (the 5 s scan is the fallback) → close at once
+   + notify "<group> time is up for today".
 4. **Safety:** only ever kill processes that (a) belong to a managed child UID,
    (b) matched an app in a *limited* group. Never kill anything in `session.slice`,
    never a process of a non-managed UID (root, system users, the admin), never
@@ -998,6 +999,12 @@ started from a terminal counts as the terminal — block the terminal (a group w
   script, then GNOME Shell extension. Agent falls back to v1 when no report.
 - [ ] **3.2 Block at launch** with `fanotify` `FAN_OPEN_EXEC_PERM` for blocked
   groups (deny exec for the child's UID) — careful with over-blocking (`java`).
+  → Partly done (2026-12-02): `proc_events.rs` listens to the kernel's proc
+  connector (exec events) and runs an enforcement-only pass ~150 ms after a
+  burst of the child's execs, so apps in a blocked or exhausted group and
+  unapproved apps are closed right after they start instead of at the next 5 s
+  tick. An app started after its group ran out is closed without the 10 s
+  warning. Still open: denying the exec itself (fanotify), so the app never runs.
 - [ ] **3.3 Web-domain groups** via the DNS web filter (count time per domain
   group, e.g. "YouTube") — separate design doc first.
 - [ ] **3.4 Allow-list mode** — superseded by 2E (new-app approval).
@@ -1057,6 +1064,8 @@ started from a terminal counts as the terminal — block the terminal (a group w
 | 2026-10-20 | No regex match rules in Phase 2 | Keep it simple; ids, prefixes, categories and exclusions cover the known needs |
 | 2026-10-20 | New-app approval = approval at first launch (2E), not install blocking | System installs already need an admin; user-level installs (Flatpak --user, Steam, AppImage) can't be blocked at install, but can at launch |
 | 2026-10-20 | `session.slice` isn't excluded, only `background.slice` and non-`app-` user services | uwsm compositor keybinding launches without `uwsm app` stay in the compositor's unit |
+| 2026-12-02 | Exec events (netlink proc connector) trigger an enforcement-only pass (scan without accounting; group status recomputed from fresh limits, extra time and approvals; homes and languages from the last tick), coalesced 150 ms after the first exec; only children with an exhausted group or new-app approval are watched (real UID from `status`). Exec'd PIDs are dropped from the scan cache, processes younger than 2 s are never cached (desktops move them into their `app-*.scope` a moment after start), and lost events (overrun, full channel) drop the whole cache. Without the connector the 5 s scan stays the only path | Apps were visible for up to 5 s before closing; a pass per exec would burn CPU on browser/Steam bursts, and extra ticks would have counted time twice |
+| 2026-12-02 | `Reason::StartedOverLimit`: an app whose oldest process started after the agent first saw its group with no time left (per (uid, group) in the heartbeat, boot-time clock ticks like `/proc` start times) is closed at once; apps already running keep warn → 10 s → SIGTERM. Only notices from earlier passes make a target a relaunch | The warning is there to let the child finish what was open; an app opened after the time was up has nothing to finish. Comparing start times instead of "first seen" keeps an agent restart from closing open apps without a warning |
 
 ---
 
@@ -1095,3 +1104,4 @@ started from a terminal counts as the terminal — block the terminal (a group w
 | 2026-10-30 | Block new apps + Blocked group (v17), Web pages board, shared `static/board.js` / `board.css`; New apps card removed. Tested end to end on the KDE machine (new app closed in 3 s, put into Blocked, dashboard notice, Allow → runs); CDP tests of both boards; server tests incl. Postgres; upgrade 0.10.17 → v17 on SQLite + Postgres. Note: an app installed and started within ~30 s can run until the agent's catalogue refresh (`CHECK_EVERY`) | release go-ahead |
 | 2026-10-30 | Profile page: time windows moved under daily limits; both edited with one shared editor (`static/dayrules.js`): only what's set is listed, grouped by value; pick days (presets or any days) and type the time; one Save also saves the other card's changes. Bigger "Block new apps" switch. Found: window times follow the admin time zone (Settings), UTC on the dev install — the card now says so | release go-ahead |
 | 2026-10-30 | README rewritten (features with screenshots, getting started; reference moved to docs/install.md, how-it-works.md, cloud.md); mobile app API compatibility checked; **v0.10.18 released** (workflow green, binaries + GHCR images) | Phase 3 / mobile |
+| 2026-12-02 | 3.2 partly: exec events from the proc connector close blocked/limited/unapproved apps right after they start; no warning for apps started after their group ran out. Unit tests for the event parser, batching, the new rule (both orders in one pass), young-process re-reads and "a pass counts no time"; the ignored `live_exec_event_arrives` test passed unprivileged on Linux 7.3. Closing on a real desktop with the root agent not yet checked | 3.2 fanotify, 3.1 |
