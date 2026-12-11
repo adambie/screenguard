@@ -57,3 +57,40 @@ pub fn tooltip_unavailable(lang: &str) -> &'static str {
         _    => "Status unavailable",
     }
 }
+
+/// "Games: 25m left" (app group with time left today).
+pub fn group_remaining(lang: &str, group: &str, time: &str) -> String {
+    match lang {
+        "pl" => format!("{group}: zostało {time}"),
+        "hu" => format!("{group}: még {time}"),
+        "de" => format!("{group}: noch {time}"),
+        "es" => format!("{group}: quedan {time}"),
+        "fr" => format!("{group} : {time} restantes"),
+        "pt" => format!("{group}: restam {time}"),
+        _    => format!("{group}: {time} left"),
+    }
+}
+
+pub fn group_time_up(lang: &str, group: &str) -> String {
+    match lang {
+        "pl" => format!("{group}: czas minął"),
+        "hu" => format!("{group}: lejárt az idő"),
+        "de" => format!("{group}: Zeit ist um"),
+        "es" => format!("{group}: se acabó el tiempo"),
+        "fr" => format!("{group} : temps écoulé"),
+        "pt" => format!("{group}: o tempo acabou"),
+        _    => format!("{group}: time's up"),
+    }
+}
+
+pub fn group_blocked(lang: &str, group: &str) -> String {
+    match lang {
+        "pl" => format!("{group}: dziś niedozwolone"),
+        "hu" => format!("{group}: ma nem engedélyezett"),
+        "de" => format!("{group}: heute nicht erlaubt"),
+        "es" => format!("{group}: no permitido hoy"),
+        "fr" => format!("{group} : pas autorisé aujourd'hui"),
+        "pt" => format!("{group}: não permitido hoje"),
+        _    => format!("{group}: not allowed today"),
+    }
+}
