@@ -304,19 +304,92 @@ pub fn parse_qname(query: &[u8]) -> Option<String> {
     }
 }
 
-/// Build an NXDOMAIN response from a DNS query packet by flipping QR=1,
-/// setting RCODE=3, and zeroing the answer/authority/additional counts.
+/// UDP payload size advertised in the OPT record of our own NXDOMAIN replies
+/// (the DNS flag day 2020 default).
+const EDNS_UDP_SIZE: u16 = 1232;
+
+/// Build an NXDOMAIN response to a DNS query.
+///
+/// The reply is the header plus the question, nothing else: records the query
+/// carried after its question (an EDNS OPT record with a cookie, say) are not
+/// copied, so the section counts match the bytes. If the query had an OPT
+/// record, the reply gets a minimal one of its own (RFC 6891 §7), with the DO
+/// bit copied (RFC 3225). RA is set: to the client this proxy is its
+/// recursive resolver.
 pub fn make_nxdomain(query: &[u8]) -> Vec<u8> {
-    let mut resp = query.to_vec();
-    resp[2] |= 0x80; // QR = 1 (response)
-    resp[3] = 0x03;  // RA=0, RCODE=3 (NXDOMAIN)
-    resp[6] = 0;
-    resp[7] = 0; // ANCOUNT = 0
-    resp[8] = 0;
-    resp[9] = 0; // NSCOUNT = 0
-    resp[10] = 0;
-    resp[11] = 0; // ARCOUNT = 0
+    let Some(question_end) = question_end(query) else {
+        // No readable question: answer with the header alone.
+        let mut resp = query[..12.min(query.len())].to_vec();
+        resp.resize(12, 0);
+        set_nxdomain_header(&mut resp, query, 0, 0);
+        return resp;
+    };
+
+    let opt = find_opt(query, question_end);
+    let mut resp = query[..question_end].to_vec();
+    set_nxdomain_header(&mut resp, query, 1, u16::from(opt.is_some()));
+    if let Some(do_bit) = opt {
+        resp.push(0); // root name
+        resp.extend_from_slice(&41u16.to_be_bytes()); // TYPE = OPT
+        resp.extend_from_slice(&EDNS_UDP_SIZE.to_be_bytes()); // CLASS = UDP size
+        resp.extend_from_slice(&[0, 0]); // extended RCODE, version 0
+        resp.extend_from_slice(&[if do_bit { 0x80 } else { 0 }, 0]); // DO + Z
+        resp.extend_from_slice(&[0, 0]); // RDLENGTH = 0
+    }
     resp
+}
+
+fn set_nxdomain_header(resp: &mut [u8], query: &[u8], qdcount: u16, arcount: u16) {
+    let flags = query.get(2).copied().unwrap_or(0);
+    // QR = 1; keep OPCODE and RD; clear AA and TC.
+    resp[2] = 0x80 | (flags & 0x79);
+    // RA = 1, Z/AD/CD = 0, RCODE = 3 (NXDOMAIN).
+    resp[3] = 0x83;
+    resp[4..6].copy_from_slice(&qdcount.to_be_bytes());
+    resp[6..8].copy_from_slice(&[0, 0]); // ANCOUNT
+    resp[8..10].copy_from_slice(&[0, 0]); // NSCOUNT
+    resp[10..12].copy_from_slice(&arcount.to_be_bytes());
+}
+
+/// Offset just past the first question (QNAME, QTYPE, QCLASS), if the query
+/// has one and it is complete.
+fn question_end(query: &[u8]) -> Option<usize> {
+    if query.len() < 12 || u16::from_be_bytes([query[4], query[5]]) == 0 {
+        return None;
+    }
+    let end = skip_name(query, 12)? + 4;
+    (end <= query.len()).then_some(end)
+}
+
+/// Offset just past the domain name starting at `pos`.
+fn skip_name(msg: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *msg.get(pos)? as usize;
+        match len {
+            0 => return Some(pos + 1),
+            l if l & 0xC0 == 0xC0 => return Some(pos + 2), // compression pointer
+            l if l & 0xC0 != 0 => return None,             // reserved label type
+            l => pos += 1 + l,
+        }
+    }
+}
+
+/// Look for an OPT record among the query's records after the question.
+/// Returns its DO bit if there is one.
+fn find_opt(query: &[u8], mut pos: usize) -> Option<bool> {
+    let count = |i: usize| u16::from_be_bytes([query[i], query[i + 1]]) as usize;
+    let records = count(6) + count(8) + count(10); // AN + NS + AR
+    for _ in 0..records {
+        pos = skip_name(query, pos)?;
+        let fixed = query.get(pos..pos + 10)?;
+        let rtype = u16::from_be_bytes([fixed[0], fixed[1]]);
+        if rtype == 41 {
+            return Some(fixed[6] & 0x80 != 0); // DO is the top bit of the TTL's flags
+        }
+        let rdlen = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
+        pos += 10 + rdlen;
+    }
+    None
 }
 
 /// Return true if `qname` matches a blocked domain exactly or as a subdomain.
@@ -682,5 +755,116 @@ mod tests {
         })
         .await
         .expect("killed proxy stops");
+    }
+
+    // --- make_nxdomain with EDNS (issue #47) ---
+
+    /// `make_query` plus an OPT record carrying an 8-byte client cookie, as
+    /// dig sends by default; with `do_bit` the DO flag is set.
+    fn make_edns_query(domain: &str, do_bit: bool) -> Vec<u8> {
+        let mut q = make_query(domain);
+        q[11] = 1; // ARCOUNT = 1
+        q.push(0); // root name
+        q.extend_from_slice(&[0x00, 0x29]); // TYPE = OPT
+        q.extend_from_slice(&[0x04, 0xD0]); // UDP size 1232
+        q.extend_from_slice(&[0, 0, if do_bit { 0x80 } else { 0 }, 0]); // TTL / flags
+        q.extend_from_slice(&[0x00, 0x0C]); // RDLENGTH = 12
+        q.extend_from_slice(&[0x00, 0x0A, 0x00, 0x08]); // COOKIE, length 8
+        q.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        q
+    }
+
+    /// Length the header counts say the message has, walking every record.
+    fn declared_len(msg: &[u8]) -> usize {
+        let count = |i: usize| u16::from_be_bytes([msg[i], msg[i + 1]]) as usize;
+        let mut pos = 12;
+        for _ in 0..count(4) {
+            pos = super::skip_name(msg, pos).unwrap() + 4;
+        }
+        for _ in 0..count(6) + count(8) + count(10) {
+            pos = super::skip_name(msg, pos).unwrap();
+            let rdlen = u16::from_be_bytes([msg[pos + 8], msg[pos + 9]]) as usize;
+            pos += 10 + rdlen;
+        }
+        pos
+    }
+
+    #[test]
+    fn nxdomain_to_edns_query_has_no_trailing_bytes() {
+        let query = make_edns_query("tiktok.com", false);
+        let resp = make_nxdomain(&query);
+        assert_eq!(declared_len(&resp), resp.len(), "counts match the bytes");
+        assert_eq!(resp[3] & 0x0F, 3, "NXDOMAIN");
+        assert_eq!(&resp[4..6], &[0, 1], "one question");
+        assert_eq!(&resp[10..12], &[0, 1], "one additional: our OPT");
+        // Question copied, client cookie not.
+        let qend = 12 + "\x06tiktok\x03com\x00".len() + 4;
+        assert_eq!(&resp[12..qend], &query[12..qend]);
+        assert_eq!(&resp[qend..], &[0, 0, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn nxdomain_copies_the_do_bit() {
+        let resp = make_nxdomain(&make_edns_query("tiktok.com", true));
+        let opt = resp.len() - 11;
+        assert_eq!(resp[opt + 7] & 0x80, 0x80);
+    }
+
+    #[test]
+    fn nxdomain_to_plain_query_has_no_opt() {
+        let query = make_query("tiktok.com");
+        let resp = make_nxdomain(&query);
+        assert_eq!(resp.len(), query.len());
+        assert_eq!(declared_len(&resp), resp.len());
+        assert_eq!(&resp[10..12], &[0, 0]);
+    }
+
+    #[test]
+    fn nxdomain_sets_ra_and_keeps_rd() {
+        let resp = make_nxdomain(&make_edns_query("tiktok.com", false));
+        assert_eq!(resp[2] & 0x01, 0x01, "RD kept");
+        assert_eq!(resp[2] & 0x06, 0, "AA and TC clear");
+        assert_eq!(resp[3] & 0x80, 0x80, "RA set");
+    }
+
+    #[test]
+    fn nxdomain_to_truncated_question_is_header_only() {
+        let mut query = make_query("tiktok.com");
+        query.truncate(query.len() - 2); // QCLASS cut off
+        let resp = make_nxdomain(&query);
+        assert_eq!(resp.len(), 12);
+        assert_eq!(&resp[4..12], &[0; 8]);
+        assert_eq!(resp[3] & 0x0F, 3);
+    }
+
+    /// End to end over UDP and TCP: an EDNS query for a blocked domain gets a
+    /// well-formed NXDOMAIN.
+    #[tokio::test]
+    async fn proxy_answers_edns_query_with_well_formed_nxdomain() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let handle = spawn(1000, vec!["tiktok.com".to_string()]).unwrap();
+        let port = handle.port();
+        let query = make_edns_query("www.tiktok.com", false);
+
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(&query, ("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 512];
+        let len = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut buf))
+            .await
+            .expect("UDP answer")
+            .unwrap();
+        assert_eq!(declared_len(&buf[..len]), len, "UDP reply well formed");
+        assert_eq!(buf[3] & 0x0F, 3);
+
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tcp.write_all(&(query.len() as u16).to_be_bytes()).await.unwrap();
+        tcp.write_all(&query).await.unwrap();
+        let mut len_buf = [0u8; 2];
+        tcp.read_exact(&mut len_buf).await.unwrap();
+        let mut resp = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+        tcp.read_exact(&mut resp).await.unwrap();
+        assert_eq!(declared_len(&resp), resp.len(), "TCP reply well formed");
+        assert_eq!(resp[3] & 0x0F, 3);
     }
 }
