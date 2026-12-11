@@ -114,12 +114,23 @@ impl AppTracker {
         Self { scanner: ProcScanner::new(), catalogs: CatalogCache::new(), accounting: AppAccounting::new(SCAN_INTERVAL) }
     }
 
-    pub fn tick(&mut self, now: Instant, users: &[TrackedUser]) -> TickResult {
+    /// Drops cached identities of `pids` (they ran `exec`), so they are read again.
+    pub fn forget(&mut self, pids: &HashSet<u32>) {
+        self.scanner.forget(pids);
+    }
+
+    /// Drops every cached identity (process-start events were lost).
+    pub fn forget_all(&mut self) {
+        self.scanner.forget_all();
+    }
+
+    /// Scan + identification without accounting: `add` and `add_groups` stay
+    /// empty and the accounting clock is untouched, so enforcement can run
+    /// between ticks without counting time twice.
+    pub fn scan(&mut self, users: &[TrackedUser]) -> TickResult {
         let uids: HashSet<u32> = users.iter().map(|u| u.uid).collect();
-        let counting: HashSet<u32> = users.iter().filter(|u| u.counting).map(|u| u.uid).collect();
         let procs = self.scanner.scan(&uids);
 
-        let mut running: HashMap<u32, BTreeSet<AppId>> = HashMap::new();
         let mut result = TickResult::default();
         for user in users {
             let mine: HashMap<u32, _> = procs.iter().filter(|(_, p)| p.uid == user.uid).map(|(k, v)| (*k, v.clone())).collect();
@@ -148,14 +159,21 @@ impl AppTracker {
                 });
                 if id.launch == Launch::App {
                     // autostarted apps are not counted (decision log)
-                    running.entry(user.uid).or_default().insert(id.app_id);
+                    result.running.entry(user.uid).or_default().insert(id.app_id);
                 }
             }
         }
-        let active: HashSet<u32> = running.keys().copied().collect();
+        result
+    }
+
+    /// One accounting tick: `scan` plus the seconds to add since the last tick.
+    pub fn tick(&mut self, now: Instant, users: &[TrackedUser]) -> TickResult {
+        let mut result = self.scan(users);
+        let counting: HashSet<u32> = users.iter().filter(|u| u.counting).map(|u| u.uid).collect();
+        let active: HashSet<u32> = result.running.keys().copied().collect();
         let secs = self.accounting.seconds(now, &counting, &active);
         for user in users {
-            let (Some(&s), Some(apps)) = (secs.get(&user.uid), running.get(&user.uid)) else { continue };
+            let (Some(&s), Some(apps)) = (secs.get(&user.uid), result.running.get(&user.uid)) else { continue };
             result.add.extend(apps.iter().map(|a| (user.uid, a.clone(), s)));
             // each running app's one group gets the tick, once per group
             let order: Vec<(&str, &[common::apps::GroupRule])> = user.groups.iter().map(|g| (g.id.as_str(), g.rules.as_slice())).collect();
@@ -168,7 +186,6 @@ impl AppTracker {
             }
             result.add_groups.extend(counted.into_iter().map(|g| (user.uid, g.to_string(), s)));
         }
-        result.running = running;
         result
     }
 }
@@ -276,6 +293,11 @@ mod tests {
         let users = [TrackedUser { uid: 1000, home, language: "en".into(), counting: true, groups, approval: None }];
         let t0 = Instant::now();
         assert!(tracker.tick(t0, &users).add.is_empty());
+        // an enforcement pass in between sees the apps but counts nothing and
+        // doesn't move the accounting clock: the next tick still adds 5 s
+        let between = tracker.scan(&users);
+        assert!(between.add.is_empty() && between.add_groups.is_empty());
+        assert!(between.running[&1000].contains(&AppId::parse("desktop:firefox").unwrap()));
         let r = tracker.tick(t0 + SCAN_INTERVAL, &users);
         let mut add = r.add.clone();
         add.sort();
