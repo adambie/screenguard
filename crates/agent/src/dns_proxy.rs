@@ -56,6 +56,20 @@ impl ProxyHandle {
         self.port
     }
 
+    /// True while both listeners are running. A listener only ends if its
+    /// task panics or is aborted; transient socket errors are retried.
+    pub fn is_alive(&self) -> bool {
+        self.tasks.iter().all(|t| !t.is_finished())
+    }
+
+    /// Stop the listeners as if they had died, for tests of recovery.
+    #[cfg(test)]
+    pub fn kill(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
     /// Replace the blocklist without restarting the proxy.
     pub async fn update_blocklist(&self, domains: Vec<String>) {
         *self.blocklist.write().await = domains;
@@ -74,18 +88,32 @@ impl Drop for ProxyHandle {
 /// free for both UDP and TCP.
 const BIND_ATTEMPTS: usize = 16;
 
+/// Pause after a socket error before the listener tries again, so an error that
+/// repeats (out of file descriptors, say) doesn't spin the CPU or flood the log.
+const SOCKET_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Bind a UDP socket and a TCP listener on the same free loopback port.
 ///
 /// The kernel picks the UDP port, so it never collides with another service
 /// (systemd-resolved's LLMNR on 5355, say) or with another proxy. If the TCP
 /// side of that port happens to be taken, another port is tried.
 fn bind_pair() -> Result<(std::net::UdpSocket, std::net::TcpListener)> {
+    bind_pair_with(|| std::net::UdpSocket::bind("127.0.0.1:0"))
+}
+
+/// `bind_pair` with the UDP bind supplied, so tests can make it fail.
+fn bind_pair_with(
+    mut bind_udp: impl FnMut() -> std::io::Result<std::net::UdpSocket>,
+) -> Result<(std::net::UdpSocket, std::net::TcpListener)> {
     let mut last_err = None;
     for _ in 0..BIND_ATTEMPTS {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let port = udp.local_addr()?.port();
-        match std::net::TcpListener::bind(("127.0.0.1", port)) {
-            Ok(tcp) => return Ok((udp, tcp)),
+        let bound = bind_udp().and_then(|udp| {
+            let port = udp.local_addr()?.port();
+            let tcp = std::net::TcpListener::bind(("127.0.0.1", port))?;
+            Ok((udp, tcp))
+        });
+        match bound {
+            Ok(pair) => return Ok(pair),
             Err(e) => last_err = Some(e),
         }
     }
@@ -119,18 +147,10 @@ pub fn spawn(uid: u32, blocked_domains: Vec<String>) -> Result<ProxyHandle> {
 
     let bl = blocklist.clone();
     let up = upstream.clone();
-    tasks.push(tokio::spawn(async move {
-        if let Err(e) = run_udp(udp, bl, up).await {
-            tracing::error!("DNS proxy UDP stopped (uid {uid}): {e}");
-        }
-    }));
+    tasks.push(tokio::spawn(run_udp(udp, bl, up)));
 
     let bl = blocklist.clone();
-    tasks.push(tokio::spawn(async move {
-        if let Err(e) = run_tcp(tcp, bl, upstream).await {
-            tracing::error!("DNS proxy TCP stopped (uid {uid}): {e}");
-        }
-    }));
+    tasks.push(tokio::spawn(run_tcp(tcp, bl, upstream)));
 
     Ok(ProxyHandle { port, blocklist, tasks })
 }
@@ -139,10 +159,17 @@ async fn run_udp(
     socket: Arc<UdpSocket>,
     blocklist: Arc<RwLock<Vec<String>>>,
     upstream: Arc<Upstream>,
-) -> Result<()> {
+) {
     let mut buf = [0u8; 4096];
     loop {
-        let (len, peer) = socket.recv_from(&mut buf).await?;
+        let (len, peer) = match socket.recv_from(&mut buf).await {
+            Ok(received) => received,
+            Err(e) => {
+                tracing::warn!("DNS proxy UDP receive failed, retrying: {e}");
+                tokio::time::sleep(SOCKET_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
         let query = buf[..len].to_vec();
         let blocked_snapshot = blocklist.read().await.clone();
         let sock = socket.clone();
@@ -159,9 +186,18 @@ async fn run_tcp(
     listener: TcpListener,
     blocklist: Arc<RwLock<Vec<String>>>,
     upstream: Arc<Upstream>,
-) -> Result<()> {
+) {
     loop {
-        let (stream, _peer) = listener.accept().await?;
+        let (stream, _peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // EMFILE, ECONNABORTED and the like pass; stopping here would
+                // leave the UID's DNS redirected to a dead port.
+                tracing::warn!("DNS proxy TCP accept failed, retrying: {e}");
+                tokio::time::sleep(SOCKET_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
         let bl = blocklist.clone();
         tokio::spawn(handle_tcp_connection(stream, bl, upstream.clone()));
     }
@@ -330,7 +366,10 @@ fn read_upstream_resolver() -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_upstream_nameserver, is_blocked, make_nxdomain, parse_qname, spawn, Upstream};
+    use super::{
+        bind_pair_with, first_upstream_nameserver, is_blocked, make_nxdomain, parse_qname, spawn,
+        Upstream, BIND_ATTEMPTS,
+    };
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::Duration;
@@ -572,5 +611,76 @@ mod tests {
         let a = spawn(1000, vec!["a.com".to_string()]).unwrap();
         let b = spawn(1001, vec!["b.com".to_string()]).unwrap();
         assert_ne!(a.port(), b.port());
+    }
+
+    // --- bind_pair (issue #46: TCP-only, UDP-only and total bind failure) ---
+
+    fn udp_any() -> std::io::Result<std::net::UdpSocket> {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+    }
+
+    /// The TCP side of the first port is taken: another port is used.
+    #[test]
+    fn bind_pair_skips_a_port_whose_tcp_side_is_taken() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        let mut first = true;
+        let (udp, tcp) = bind_pair_with(|| {
+            if std::mem::take(&mut first) {
+                std::net::UdpSocket::bind(("127.0.0.1", taken_port))
+            } else {
+                udp_any()
+            }
+        })
+        .unwrap();
+        let port = udp.local_addr().unwrap().port();
+        assert_ne!(port, taken_port);
+        assert_eq!(tcp.local_addr().unwrap().port(), port);
+    }
+
+    /// A UDP bind error is retried too.
+    #[test]
+    fn bind_pair_retries_a_failed_udp_bind() {
+        let mut calls = 0;
+        let (udp, tcp) = bind_pair_with(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+            } else {
+                udp_any()
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(udp.local_addr().unwrap().port(), tcp.local_addr().unwrap().port());
+    }
+
+    /// When no port works, the error reaches the caller after a bounded
+    /// number of tries.
+    #[test]
+    fn bind_pair_gives_up_with_an_error() {
+        let mut calls = 0;
+        let err = bind_pair_with(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::AddrInUse))
+        })
+        .unwrap_err();
+        assert_eq!(calls, BIND_ATTEMPTS);
+        assert!(err.to_string().contains("no loopback port free"));
+    }
+
+    /// A proxy reports itself alive until its listeners stop.
+    #[tokio::test]
+    async fn proxy_is_alive_until_killed() {
+        let handle = spawn(1000, vec!["a.com".to_string()]).unwrap();
+        assert!(handle.is_alive());
+        handle.kill();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while handle.is_alive() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("killed proxy stops");
     }
 }

@@ -219,6 +219,11 @@ impl HeartbeatLoop {
                     };
 
                     self.check_cache_ttl_warning().await;
+                    // Replace a DNS proxy that died, or retry one that could not
+                    // start, so no UID stays redirected to a dead port.
+                    if let Err(e) = self.web_filter.heal().await {
+                        tracing::warn!("Web filter heal failed: {e}");
+                    }
                     self.send_heartbeat(
                         &session_states,
                         &mut active_since,

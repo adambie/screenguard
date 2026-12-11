@@ -82,6 +82,8 @@ table inet screenguard {
 
 Port assignment for per-UID DNS proxy: the kernel picks a free loopback port (UDP bound to `127.0.0.1:0`, TCP then bound to the same number, retried if that is taken), so the proxy never collides with other services such as systemd-resolved's LLMNR on 5355. The sockets are bound before the nftables rules are rebuilt, and a UID keeps its proxy and port for as long as it stays filtered — adding or removing other UIDs never moves it. Ports in the examples above (5354, 5355) are illustrative.
 
+Failure policy: if a UID's proxy cannot be started, that UID gets no redirect rule — it stays unfiltered with working DNS rather than having DNS sent to a dead port. The other UIDs are filtered as usual, and the agent logs an error naming the unfiltered UIDs. Listeners don't stop on transient socket errors (they log, back off 1 s and continue). On every heartbeat the agent checks its proxies: a dead one is replaced on a new port and nftables is rebuilt at once; a UID that failed to start is retried at most once a minute.
+
 Agent creates the table and chains on startup (idempotent `nft -f`), tears down the entire `inet screenguard` table on clean exit. Systemd `ExecStopPost` should also run a cleanup command in case of crash.
 
 ---
