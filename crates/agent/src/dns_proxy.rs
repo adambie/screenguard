@@ -45,11 +45,17 @@ impl Upstream {
 
 /// Handle to a running per-UID DNS proxy. Aborts listener tasks on drop.
 pub struct ProxyHandle {
+    port: u16,
     blocklist: Arc<RwLock<Vec<String>>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl ProxyHandle {
+    /// The loopback port both the UDP and the TCP listener are bound to.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Replace the blocklist without restarting the proxy.
     pub async fn update_blocklist(&self, domains: Vec<String>) {
         *self.blocklist.write().await = domains;
@@ -64,44 +70,76 @@ impl Drop for ProxyHandle {
     }
 }
 
+/// How many kernel-chosen ports to try before giving up on finding one that is
+/// free for both UDP and TCP.
+const BIND_ATTEMPTS: usize = 16;
+
+/// Bind a UDP socket and a TCP listener on the same free loopback port.
+///
+/// The kernel picks the UDP port, so it never collides with another service
+/// (systemd-resolved's LLMNR on 5355, say) or with another proxy. If the TCP
+/// side of that port happens to be taken, another port is tried.
+fn bind_pair() -> Result<(std::net::UdpSocket, std::net::TcpListener)> {
+    let mut last_err = None;
+    for _ in 0..BIND_ATTEMPTS {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let port = udp.local_addr()?.port();
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "no loopback port free for both UDP and TCP after {BIND_ATTEMPTS} tries: {}",
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
 /// Spawn UDP + TCP DNS proxy listeners for a single managed UID.
+///
+/// Both sockets are bound before this returns, on a port the kernel picks:
+/// an error here means no proxy is listening, so the caller must not redirect
+/// the UID's DNS to it. The port is in the returned handle.
 ///
 /// All DNS queries from that UID are redirected here by nftables. Blocked
 /// domains get an NXDOMAIN response; everything else is forwarded to the
 /// upstream resolver.
-pub fn spawn(uid: u32, port: u16, blocked_domains: Vec<String>) -> Result<ProxyHandle> {
-    let upstream = Arc::new(Upstream::new(UPSTREAM_REFRESH, read_upstream_resolver));
-    tracing::debug!("DNS proxy for UID {uid} on port {port}");
+pub fn spawn(uid: u32, blocked_domains: Vec<String>) -> Result<ProxyHandle> {
+    let (udp, tcp) = bind_pair()?;
+    udp.set_nonblocking(true)?;
+    tcp.set_nonblocking(true)?;
+    let udp = Arc::new(UdpSocket::from_std(udp)?);
+    let tcp = TcpListener::from_std(tcp)?;
+    let port = udp.local_addr()?.port();
+    tracing::info!("DNS proxy for UID {uid} listening on 127.0.0.1:{port} (UDP+TCP)");
 
+    let upstream = Arc::new(Upstream::new(UPSTREAM_REFRESH, read_upstream_resolver));
     let blocklist = Arc::new(RwLock::new(blocked_domains));
     let mut tasks = Vec::new();
 
     let bl = blocklist.clone();
     let up = upstream.clone();
     tasks.push(tokio::spawn(async move {
-        if let Err(e) = run_udp(port, bl, up).await {
+        if let Err(e) = run_udp(udp, bl, up).await {
             tracing::error!("DNS proxy UDP stopped (uid {uid}): {e}");
         }
     }));
 
     let bl = blocklist.clone();
     tasks.push(tokio::spawn(async move {
-        if let Err(e) = run_tcp(port, bl, upstream).await {
+        if let Err(e) = run_tcp(tcp, bl, upstream).await {
             tracing::error!("DNS proxy TCP stopped (uid {uid}): {e}");
         }
     }));
 
-    Ok(ProxyHandle { blocklist, tasks })
+    Ok(ProxyHandle { port, blocklist, tasks })
 }
 
 async fn run_udp(
-    port: u16,
+    socket: Arc<UdpSocket>,
     blocklist: Arc<RwLock<Vec<String>>>,
     upstream: Arc<Upstream>,
 ) -> Result<()> {
-    let socket = Arc::new(UdpSocket::bind(format!("127.0.0.1:{port}")).await?);
-    tracing::info!("DNS proxy UDP listening on 127.0.0.1:{port}");
-
     let mut buf = [0u8; 4096];
     loop {
         let (len, peer) = socket.recv_from(&mut buf).await?;
@@ -118,13 +156,10 @@ async fn run_udp(
 }
 
 async fn run_tcp(
-    port: u16,
+    listener: TcpListener,
     blocklist: Arc<RwLock<Vec<String>>>,
     upstream: Arc<Upstream>,
 ) -> Result<()> {
-    let listener = TcpListener::bind(format!("127.0.0.1:{port}")).await?;
-    tracing::info!("DNS proxy TCP listening on 127.0.0.1:{port}");
-
     loop {
         let (stream, _peer) = listener.accept().await?;
         let bl = blocklist.clone();
@@ -295,7 +330,7 @@ fn read_upstream_resolver() -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_upstream_nameserver, is_blocked, make_nxdomain, parse_qname, Upstream};
+    use super::{first_upstream_nameserver, is_blocked, make_nxdomain, parse_qname, spawn, Upstream};
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::time::Duration;
@@ -487,5 +522,55 @@ mod tests {
         let list = vec!["youtube.com".to_string(), "tiktok.com".to_string()];
         assert!(is_blocked("www.tiktok.com", &list));
         assert!(!is_blocked("google.com", &list));
+    }
+
+    // --- spawn ---
+
+    /// `spawn` returns only once both listeners are bound, on one port, and the
+    /// proxy answers there over UDP and TCP: nftables can redirect to it at once.
+    #[tokio::test]
+    async fn spawn_listens_on_udp_and_tcp_before_returning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let handle = spawn(1000, vec!["tiktok.com".to_string()]).unwrap();
+        let port = handle.port();
+        assert_ne!(port, 0);
+
+        // The port is held for both protocols.
+        assert!(std::net::UdpSocket::bind(("127.0.0.1", port)).is_err());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+
+        let query = make_query("www.tiktok.com");
+
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(&query, ("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 512];
+        let len = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut buf))
+            .await
+            .expect("UDP answer")
+            .unwrap();
+        assert_eq!(buf[3] & 0x0F, 3, "NXDOMAIN over UDP");
+        assert_eq!(&buf[..2], &query[..2], "same transaction id");
+        assert!(len >= 12);
+
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tcp.write_all(&(query.len() as u16).to_be_bytes()).await.unwrap();
+        tcp.write_all(&query).await.unwrap();
+        let mut len_buf = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut len_buf))
+            .await
+            .expect("TCP answer")
+            .unwrap();
+        let mut resp = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+        tcp.read_exact(&mut resp).await.unwrap();
+        assert_eq!(resp[3] & 0x0F, 3, "NXDOMAIN over TCP");
+    }
+
+    /// Two proxies never share a port.
+    #[tokio::test]
+    async fn spawned_proxies_get_distinct_ports() {
+        let a = spawn(1000, vec!["a.com".to_string()]).unwrap();
+        let b = spawn(1001, vec!["b.com".to_string()]).unwrap();
+        assert_ne!(a.port(), b.port());
     }
 }
