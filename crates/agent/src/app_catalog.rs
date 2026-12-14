@@ -27,6 +27,8 @@ pub struct DesktopEntry {
     pub plain: bool,
     /// `StartupWMClass`, lower-cased.
     pub wmclass: Option<String>,
+    /// `Terminal=true`: a command-line program run inside a terminal (vim, htop).
+    pub terminal: bool,
     /// Steam game shortcut: `Exec=steam steam://rungameid/<id>`.
     pub steam_appid: Option<String>,
     /// freedesktop `Categories=` (e.g. `Game`, `WebBrowser`), main and additional.
@@ -343,6 +345,7 @@ fn parse_entry(text: &str, id: &str) -> Option<DesktopEntry> {
         binaries,
         plain,
         wmclass: kv.get("StartupWMClass").map(|s| s.to_lowercase()),
+        terminal: flag("Terminal"),
         categories: kv
             .get("Categories")
             .map(|c| c.split(';').map(str::trim).filter(|c| !c.is_empty()).map(str::to_string).collect())
@@ -463,6 +466,11 @@ pub(crate) mod fixture {
             ("vim.desktop", "Name=Vim\nExec=vim %F\nTerminal=true\nIcon=gvim"),
             ("mousepad.desktop", "Name=Mousepad\nExec=env GDK_BACKEND=x11 mousepad %F\nIcon=org.xfce.mousepad"),
             ("xfce4-panel.desktop", "Name=Panel\nExec=xfce4-panel\nNoDisplay=true"),
+            // Linux Mint XFCE (#49): a visible settings entry for the panel's own binary
+            ("panel-preferences.desktop", "Name=Panel\nExec=xfce4-panel --preferences\nIcon=org.xfce.panel\nCategories=XFCE;GTK;Settings;DesktopSettings;X-XFCE-SettingsDialog;"),
+            ("thunar.desktop", "Name=Thunar File Manager\nExec=thunar %F\nIcon=org.xfce.thunar\nCategories=System;Utility;Core;GTK;FileTools;FileManager;"),
+            ("supertuxkart.desktop", "Name=SuperTuxKart\nExec=supertuxkart\nIcon=supertuxkart\nCategories=Game;ArcadeGame;"),
+            ("htop.desktop", "Name=Htop\nExec=htop\nTerminal=true\nIcon=htop"),
             ("steam.desktop", "Name=Steam\nExec=/usr/bin/steam %U\nIcon=steam"),
             ("nextcloud.desktop", "Name=Nextcloud\nExec=nextcloud\nIcon=Nextcloud"),
             ("org.mozilla.firefox.desktop", "Name=Firefox (Flatpak)\nExec=/usr/bin/flatpak run --branch=stable --command=firefox org.mozilla.firefox @@u %u @@\nIcon=org.mozilla.firefox"),

@@ -19,6 +19,32 @@ const AUTOSTART_WINDOW_TICKS: u64 = 60 * 100; // USER_HZ = 100
 /// this id, whatever the real app is.
 const SELF_SCOPE_IDS: &[&str] = &["org.chromium.Chromium"];
 const MAX_DEPTH: usize = 64;
+
+/// Panels, docks, desktops and shells: part of the desktop, never an app, even
+/// when a visible entry names their binary (Mint's `panel-preferences.desktop`
+/// runs `xfce4-panel --preferences`, #49). They are not counted, not limited,
+/// and don't own what is launched from them. Matched on exe basename, argv[0]
+/// basename or comm (15 chars).
+const DESKTOP_SHELLS: &[&str] = &[
+    "xfce4-panel",
+    "xfdesktop",
+    "mate-panel",
+    "lxpanel",
+    "lxqt-panel",
+    "budgie-panel",
+    "budgie-desktop",
+    "cinnamon",
+    "gnome-shell",
+    "plasmashell",
+    "wingpanel",
+    "plank",
+    "cairo-dock",
+    "tint2",
+    "waybar",
+    "polybar",
+    "nwg-panel",
+    "nwg-dock",
+];
 /// Processes Wine itself starts next to any Windows program (plain Wine, Lutris,
 /// Bottles). Under Proton they inherit the game's `steam:` id from `reaper`.
 const WINE_SYSTEM_EXES: &[&str] = &[
@@ -232,6 +258,9 @@ impl<'a> Ctx<'a> {
         if let Some(id) = self.special_case(p) {
             return Identified { app_id: id, launch: Launch::App, desktop_id: None };
         }
+        if is_desktop_shell(p) {
+            return self.other(p);
+        }
 
         let (mut kind, mut unit) = classify(&p.cgroup);
         if matches!(kind, CgKind::UserService | CgKind::Background) {
@@ -358,22 +387,42 @@ impl<'a> Ctx<'a> {
         self.cat.get(id)
     }
 
-    /// Highest ancestor that resolves to a visible entry; the walk stops when the
-    /// parent is not a managed user's process (PID 1, root, another user) or is the
-    /// user's systemd. A terminal or file manager owns what it starts.
+    /// Closest ancestor (the process itself first) that resolves to a visible
+    /// entry; the walk stops when the parent is not a managed user's process
+    /// (PID 1, root, another user) or is the user's systemd.
+    ///
+    /// Closest, not highest, so an app started from a file manager, a panel or a
+    /// terminal counts as itself and its own limit applies (#49). Entries with
+    /// `Terminal=true` (vim, htop) are passed over while a GUI entry is further
+    /// up, so a terminal still owns the command-line programs run in it; with no
+    /// GUI entry above, the closest such entry is used. Desktop shells and panels
+    /// never own anything.
     fn launch_root(&self, p: &'a ProcInfo) -> Option<(&'a ProcInfo, &'a DesktopEntry)> {
-        let mut best = None;
+        let mut terminal_program = None;
         for q in self.ancestors(p) {
-            if let Some(e) = self.cat.by_process(q).filter(|e| e.visible) {
-                best = Some((q, e));
+            if !is_desktop_shell(q)
+                && let Some(e) = self.cat.by_process(q).filter(|e| e.visible)
+            {
+                if !e.terminal {
+                    return Some((q, e));
+                }
+                terminal_program.get_or_insert((q, e));
             }
             match self.parent(q) {
                 Some(parent) if parent.uid == q.uid && parent.comm != "systemd" => {}
                 _ => break,
             }
         }
-        best
+        terminal_program
     }
+}
+
+fn is_desktop_shell(p: &ProcInfo) -> bool {
+    let a0 = p.argv.first().map(|s| basename(s));
+    [p.exe.as_deref().map(basename), a0, Some(p.comm.as_str())]
+        .into_iter()
+        .flatten()
+        .any(|n| DESKTOP_SHELLS.contains(&n))
 }
 
 #[cfg(test)]
@@ -602,6 +651,56 @@ mod tests {
         is(&r, 2302, "desktop:xfce4-terminal", Launch::App); // Q6: terminal owns it
         is(&r, 2100, "exe:xfce4-panel", Launch::Other);
         is(&r, 1999, "exe:xfce4-session", Launch::Other);
+    }
+
+    /// #49, Linux Mint XFCE: no app units, a visible `panel-preferences` entry
+    /// for the panel binary, games started from Thunar. Each app counts as itself.
+    #[test]
+    fn xfce_mint_apps_launched_from_panel_and_thunar() {
+        let w = World::new();
+        let s = "/user.slice/user-1000.slice/session-2.scope";
+        w.add(P { pid: 1999, ppid: 1, start: 150, comm: "xfce4-session", exe: Some("/usr/bin/xfce4-session"), argv: &["xfce4-session"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2100, ppid: 1999, start: 200, comm: "xfce4-panel", exe: Some("/usr/bin/xfce4-panel"), argv: &["xfce4-panel", "--display", ":0.0", "--sm-client-id", "2abc"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2110, ppid: 2100, start: 210, comm: "panel-6-whisker", exe: Some("/usr/lib/x86_64-linux-gnu/xfce4/panel/wrapper-2.0"), argv: &["/usr/lib/x86_64-linux-gnu/xfce4/panel/wrapper-2.0"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2200, ppid: 2100, start: 90_000, comm: "firefox", exe: Some("/usr/lib/firefox/firefox"), argv: &["/usr/lib/firefox/firefox"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2201, ppid: 2200, start: 90_100, comm: "Web Content", exe: Some("/usr/lib/firefox/firefox"), argv: &["/usr/lib/firefox/firefox", "-contentproc"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2300, ppid: 2100, start: 90_000, comm: "xfce4-terminal", exe: Some("/usr/bin/xfce4-terminal"), argv: &["xfce4-terminal"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2301, ppid: 2300, start: 90_100, comm: "bash", exe: Some("/usr/bin/bash"), argv: &["bash"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2400, ppid: 2100, start: 90_000, comm: "Thunar", exe: Some("/usr/bin/thunar"), argv: &["Thunar"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2401, ppid: 2400, start: 91_000, comm: "supertuxkart", exe: Some("/usr/games/supertuxkart"), argv: &["/usr/games/supertuxkart"], cgroup: s, ..Default::default() })
+            .add(P { pid: 2500, ppid: 2100, start: 90_000, comm: "my-script.sh", exe: Some("/usr/bin/bash"), argv: &["/bin/bash", "/home/kid/my-script.sh"], cgroup: s, ..Default::default() });
+        let r = w.run();
+        is(&r, 2200, "desktop:firefox", Launch::App);
+        is(&r, 2201, "desktop:firefox", Launch::App);
+        is(&r, 2300, "desktop:xfce4-terminal", Launch::App);
+        is(&r, 2301, "desktop:xfce4-terminal", Launch::App);
+        is(&r, 2400, "desktop:thunar", Launch::App);
+        is(&r, 2401, "desktop:supertuxkart", Launch::App);
+        // the panel, its plugins and what it starts without an entry: not apps
+        for pid in [2100, 2110, 2500] {
+            assert_eq!(r[&pid].launch, Launch::Other, "pid {pid} ({:?})", r[&pid]);
+            assert!(!r[&pid].app_id.is_app(), "pid {pid} ({:?})", r[&pid]);
+        }
+    }
+
+    /// A GUI app started from a terminal counts as itself; a command-line
+    /// program with a `Terminal=true` entry still counts as the terminal; with
+    /// no terminal above it (a tty, ssh), it counts as itself.
+    #[test]
+    fn terminal_owns_cli_programs_not_gui_apps() {
+        let w = World::new();
+        let s = "/user.slice/user-1000.slice/session-2.scope";
+        w.add(P { pid: 3000, ppid: 1, start: 200, comm: "xfce4-terminal", exe: Some("/usr/bin/xfce4-terminal"), argv: &["xfce4-terminal"], cgroup: s, ..Default::default() })
+            .add(P { pid: 3001, ppid: 3000, start: 90_000, comm: "bash", exe: Some("/usr/bin/bash"), argv: &["bash"], cgroup: s, ..Default::default() })
+            .add(P { pid: 3002, ppid: 3001, start: 90_100, comm: "htop", exe: Some("/usr/bin/htop"), argv: &["htop"], cgroup: s, ..Default::default() })
+            .add(P { pid: 3003, ppid: 3001, start: 90_200, comm: "supertuxkart", exe: Some("/usr/games/supertuxkart"), argv: &["supertuxkart"], cgroup: s, ..Default::default() })
+            .add(P { pid: 3100, ppid: 1, start: 90_000, comm: "login", exe: Some("/usr/bin/login"), argv: &["login"], cgroup: s, uid: 0, ..Default::default() })
+            .add(P { pid: 3101, ppid: 3100, start: 90_100, comm: "bash", exe: Some("/usr/bin/bash"), argv: &["-bash"], cgroup: s, ..Default::default() })
+            .add(P { pid: 3102, ppid: 3101, start: 90_200, comm: "vim", exe: Some("/usr/bin/vim"), argv: &["vim"], cgroup: s, ..Default::default() });
+        let r = w.run();
+        is(&r, 3002, "desktop:xfce4-terminal", Launch::App);
+        is(&r, 3003, "desktop:supertuxkart", Launch::App);
+        is(&r, 3102, "desktop:vim", Launch::App);
     }
 
     #[test]

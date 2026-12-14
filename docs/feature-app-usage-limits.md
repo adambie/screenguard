@@ -288,10 +288,15 @@ For each process of a managed child (real UID), first match wins (validated in
      the process's children (they stay in the launcher's unit), else continue
      with step 5.
 5. **Process tree**: walk up from the process until the parent is PID 1, the
-   user's `systemd`, or another user; the **launch root** is the highest process
-   on that path that resolves to a visible `.desktop` entry → `desktop:<id>`.
-   Desktop shells/panels have no visible entry, so they're skipped naturally; a
-   terminal or file manager owns what it starts (Q6).
+   user's `systemd`, or another user; the **launch root** is the closest process
+   on that path (the process itself first) that resolves to a visible `.desktop`
+   entry → `desktop:<id>`. Entries with `Terminal=true` (vim, htop) are passed
+   over while a GUI entry is further up, so a terminal owns the command-line
+   programs run in it, but an app started from a terminal, file manager or panel
+   counts as itself (Q6, #49). Desktop shells, panels and docks (a fixed list:
+   `xfce4-panel`, `mate-panel`, `plasmashell`, …) are never apps and own
+   nothing, even when a visible entry names their binary (Mint's
+   `panel-preferences.desktop` runs `xfce4-panel --preferences`).
 6. **No visible `.desktop` match** → not an app (see filter below), kept only as
    `exe:<name>` in a hidden "other" bucket for diagnostics.
 
@@ -1014,7 +1019,7 @@ started from a terminal counts as the terminal — block the terminal (a group w
 | Q3 | Which scan interval keeps CPU ≤ 1 % on the slowest machine? | 2026-10-20: 5 s — ≤ 0.11 % of one core even with full reads; ~0.04 % with cached identities (see 0.6). |
 | Q4 | Does an old (0.10.x) server tolerate unknown WS message types? (step 1.4) | 2026-10-20: yes — catch-all arm logs at debug since `204a3be`; handler errors never close the socket. |
 | Q5 | Should group limits be per profile only, or allow a global default per group? | |
-| Q6 | Count apps launched from a terminal as the terminal (inherited scope) or try to attribute to the child process's exe? | 2026-10-20: v1 counts them as the terminal (the launch root) — simple and consistent across desktops; revisit if needed. |
+| Q6 | Count apps launched from a terminal as the terminal (inherited scope) or try to attribute to the child process's exe? | 2026-10-20: v1 counts them as the terminal (the launch root) — simple and consistent across desktops; revisit if needed. 2026-12-14 (#49): revisited — highest-wins let a game started from Thunar or a terminal count as Thunar/the terminal, dodging its limit. Now the closest visible entry wins; only `Terminal=true` programs still count as the terminal. |
 
 ---
 
