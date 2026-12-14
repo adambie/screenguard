@@ -24,6 +24,12 @@ impl Db {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite DB at: {path}"))?;
+        // The DB holds the auth token: root only, also on installs made before
+        // this was enforced (#44). The data dir is made private only at its
+        // standard place, never a directory chosen by an override.
+        if let Err(e) = common::private_files::restrict_sqlite(Path::new(path), path == DB_PATH) {
+            tracing::warn!("Could not make the agent database private: {e}");
+        }
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         let db = Self { conn };
         db.create_schema()?;
@@ -1029,6 +1035,21 @@ mod tests {
     use common::models::{UserConfig, UserStatus};
     use rusqlite::Connection;
     use uuid::Uuid;
+
+    /// #44: an agent database left world-readable by an older agent is
+    /// root-only once the agent opens it.
+    #[test]
+    fn open_makes_an_existing_database_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sg-agent-perm-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.db");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Db::open(Some(path.to_str().unwrap())).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn conn(url: &str, cloud_account: Option<&str>) -> ServerConnection {
         ServerConnection {

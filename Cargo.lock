@@ -328,6 +328,7 @@ name = "common"
 version = "0.10.2"
 dependencies = [
  "chrono",
+ "libc",
  "serde",
  "serde_json",
  "uuid",

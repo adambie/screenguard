@@ -4,7 +4,7 @@ use std::path::Path;
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/screenguard/server.toml";
 const CONFIG_PATH_ENV: &str = "SCREENGUARD_SERVER_CONFIG";
-const DEFAULT_DB_PATH: &str = "/var/lib/screenguard/server.db";
+pub const DEFAULT_DB_PATH: &str = "/var/lib/screenguard/server.db";
 const DB_PATH_ENV: &str = "SCREENGUARD_SERVER_DB";
 const DATABASE_URL_ENV: &str = "DATABASE_URL";
 const JWT_SECRET_ENV: &str = "SCREENGUARD_SERVER_JWT_SECRET";

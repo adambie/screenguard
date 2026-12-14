@@ -478,7 +478,8 @@ if [[ ${INSTALL_SERVER:-0} -eq 1 ]]; then
     cp "${TMP}/screenguard-server" "${INSTALL_DIR}/screenguard-server"
     info "Installed ${INSTALL_DIR}/screenguard-server"
 
-    [[ -z $DB_URL ]] && mkdir -p "${DATA_DIR}"
+    # root only: the databases hold the agent token and admin password hash (#44)
+    [[ -z $DB_URL ]] && mkdir -p "${DATA_DIR}" && chmod 700 "${DATA_DIR}"
 
     if [[ ! -f "${CONFIG_DIR}/server.toml" ]]; then
         if [[ -n $DB_URL ]]; then
@@ -496,6 +497,7 @@ db_path     = "${DATA_DIR}/server.db"
 enable_mdns = true
 EOF
         fi
+        chmod 600 "${CONFIG_DIR}/server.toml"  # may hold a database password
         info "Created ${CONFIG_DIR}/server.toml"
     else
         warn "Config already exists, skipping: ${CONFIG_DIR}/server.toml"
@@ -557,6 +559,7 @@ if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
     fi
 
     mkdir -p "${DATA_DIR}"
+    chmod 700 "${DATA_DIR}"  # root only: the agent database holds its auth token (#44)
 
     if [[ ! -f "${CONFIG_DIR}/agent.toml" ]]; then
         # Derive web UI URL: same host as server, web UI port.

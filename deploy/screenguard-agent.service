@@ -12,6 +12,7 @@ RestartSec=5
 
 ProtectSystem=strict
 ReadWritePaths=/var/lib/screenguard
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=read-only

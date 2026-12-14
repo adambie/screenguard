@@ -107,6 +107,8 @@ fn wss_to_http(url: &str) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Files the agent creates (database, journals, pairing code) are root's only (#44).
+    common::private_files::private_umask();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

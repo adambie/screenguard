@@ -31,6 +31,14 @@ pub async fn open(cfg: &crate::config::ServerConfig) -> Result<DbPool> {
     if is_sqlite {
         sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await?;
         sqlx::query("PRAGMA foreign_keys=ON").execute(&pool).await?;
+        if cfg.database_url.is_none() {
+            // After WAL mode is on, so the -wal/-shm files exist and are covered.
+            // The data dir is made private only at its standard place (#44).
+            let private_dir = cfg.db_path == crate::config::DEFAULT_DB_PATH;
+            if let Err(e) = common::private_files::restrict_sqlite(std::path::Path::new(&cfg.db_path), private_dir) {
+                tracing::warn!("Could not make the server database private: {e}");
+            }
+        }
     }
 
     create_tables(&pool).await?;
@@ -2604,6 +2612,27 @@ mod tests {
         assert_eq!(delete_admin(&pool, id).await.unwrap(), DeleteAdmin::NotFound);
         assert_eq!(delete_admin(&pool, first).await.unwrap(), DeleteAdmin::LastAdmin);
         assert_eq!(admin_count(&pool).await.unwrap(), 1);
+    }
+
+    /// #44: a database left world-readable by an older server, and its WAL
+    /// files, are root-only once the server opens it.
+    #[tokio::test]
+    async fn open_makes_an_existing_database_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sg-perm-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.db");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let cfg = crate::config::ServerConfig { db_path: path.display().to_string(), ..Default::default() };
+        let _pool = open(&cfg).await.unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        let wal = dir.join("server.db-wal");
+        if wal.exists() {
+            assert_eq!(mode(&wal), 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
