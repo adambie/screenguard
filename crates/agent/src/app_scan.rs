@@ -17,6 +17,28 @@ pub fn supported() -> bool {
     Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
 }
 
+/// A process younger than this is read again on every scan instead of cached:
+/// desktops move a freshly launched process into its `app-*.scope`, and
+/// launchers may still be setting it up, a moment after it starts.
+const SETTLE_SECS: u64 = 2;
+
+/// `USER_HZ`: the unit of `/proc` start times.
+fn clk_tck() -> u64 {
+    // SAFETY: sysconf has no memory effects.
+    unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64
+}
+
+/// Now, on the clock `ProcInfo::start_ticks` uses: time since boot including
+/// suspend, in `USER_HZ` ticks.
+pub fn now_ticks() -> u64 {
+    // SAFETY: all-zero is a valid timespec; clock_gettime only writes to it.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out-pointer; CLOCK_BOOTTIME always exists on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    let hz = clk_tck();
+    ts.tv_sec as u64 * hz + ts.tv_nsec as u64 * hz / 1_000_000_000
+}
+
 /// One process of a managed user, as read once when it was first seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcInfo {
@@ -53,7 +75,8 @@ struct Cached {
 }
 
 /// Enumerates processes, doing the full reads only for processes not seen
-/// before (keyed by pid + start time + comm, so PID reuse and `exec` are noticed).
+/// before (keyed by pid + start time + comm, so PID reuse and `exec` are noticed)
+/// or younger than `SETTLE_SECS`.
 pub struct ProcScanner {
     root: PathBuf,
     cache: HashMap<u32, Cached>,
@@ -68,9 +91,24 @@ impl ProcScanner {
         Self { root: root.into(), cache: HashMap::new() }
     }
 
+    /// Drops what is remembered about `pids`, so the next scan reads them again:
+    /// after an `exec` that kept the name, the cached command line and executable
+    /// would be the old program's.
+    pub fn forget(&mut self, pids: &HashSet<u32>) {
+        for pid in pids {
+            self.cache.remove(pid);
+        }
+    }
+
+    /// Drops everything remembered, e.g. after process-start events were lost.
+    pub fn forget_all(&mut self) {
+        self.cache.clear();
+    }
+
     /// Returns the current processes of `uids`, keyed by pid.
     pub fn scan(&mut self, uids: &HashSet<u32>) -> HashMap<u32, ProcInfo> {
         let mut seen = HashMap::with_capacity(self.cache.len());
+        let settled_before = now_ticks().saturating_sub(SETTLE_SECS * clk_tck());
         let Ok(entries) = fs::read_dir(&self.root) else {
             return HashMap::new();
         };
@@ -80,7 +118,7 @@ impl ProcScanner {
             };
             let Some(stat) = self.read_stat(pid) else { continue };
             let cached = match self.cache.remove(&pid) {
-                Some(mut c) if c.start_ticks == stat.start_ticks && c.comm == stat.comm => {
+                Some(mut c) if c.start_ticks == stat.start_ticks && c.comm == stat.comm && c.start_ticks <= settled_before => {
                     // reparenting (double fork, launcher exited) changes ppid
                     if let Some(info) = c.info.as_mut() {
                         info.ppid = stat.ppid;
@@ -159,7 +197,7 @@ fn parse_stat(s: &str) -> Option<Stat> {
     Some(Stat { ppid: rest.get(1)?.parse().ok()?, start_ticks: rest.get(19)?.parse().ok()?, comm })
 }
 
-fn parse_real_uid(status: &str) -> Option<u32> {
+pub(crate) fn parse_real_uid(status: &str) -> Option<u32> {
     status.lines().find_map(|l| l.strip_prefix("Uid:"))?.split_whitespace().next()?.parse().ok()
 }
 
@@ -352,6 +390,33 @@ mod tests {
         let p = procs.get(&me).expect("own process listed");
         assert!(p.exe.is_some());
         assert!(!p.argv.is_empty());
+    }
+
+    #[test]
+    fn now_ticks_is_on_the_start_time_clock() {
+        let before = now_ticks();
+        let mut child = std::process::Command::new("sleep").arg("10").spawn().unwrap();
+        let stat = parse_stat(&fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap()).unwrap();
+        let after = now_ticks();
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert!((before..=after).contains(&stat.start_ticks), "start {} not in {before}..={after}", stat.start_ticks);
+    }
+
+    #[test]
+    fn young_processes_are_read_again_until_settled() {
+        let fp = FakeProc::new();
+        let young = now_ticks();
+        let (launcher, app) = ("/user.slice/user-1000.slice/session-2.scope", "/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-x-1.scope");
+        fp.add(P { pid: 30, start: young, comm: "x", argv: &["x"], cgroup: launcher, ..Default::default() });
+        fp.add(P { pid: 31, comm: "y", argv: &["y"], cgroup: launcher, ..Default::default() });
+        let mut sc = ProcScanner::with_root(fp.path());
+        sc.scan(&uids(&[1000]));
+        // the desktop moves both into an app scope: only the young one is re-read
+        fp.add(P { pid: 30, start: young, comm: "x", argv: &["x"], cgroup: app, ..Default::default() });
+        fp.add(P { pid: 31, comm: "y", argv: &["y"], cgroup: app, ..Default::default() });
+        let procs = sc.scan(&uids(&[1000]));
+        assert_eq!((procs[&30].cgroup.as_str(), procs[&31].cgroup.as_str()), (app, launcher));
     }
 
     #[test]

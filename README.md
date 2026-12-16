@@ -58,7 +58,7 @@ When time is up, the child gets a warning and then the desktop is locked. By def
 
 **Apps & limits** shows every app the child has used as a tile. Drag an app into a group to manage it, drop one app onto another to start a new group, or drag it back to *Unmanaged apps*. Each group has its own daily limit — the same every day or per weekday — set right in its box, with a bar showing today's use and quick buttons for extra time.
 
-Ready-made groups: **Games** (every app whose menu entry says it's a game, all Steam games, Minecraft), **Web browsers**, and **Blocked** for apps that are never allowed. Games and browsers installed later join their group automatically. When a group's time runs out, its apps are closed after a 10-second warning — only those apps, nothing else.
+Ready-made groups: **Games** (every app whose menu entry says it's a game, all Steam games, Minecraft), **Web browsers**, and **Blocked** for apps that are never allowed. Games and browsers installed later join their group automatically. When a group's time runs out, its open apps are closed after a 10-second warning; one started after that is closed as soon as it starts — only those apps, nothing else.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/web-apps-board-dark.png">
