@@ -1,6 +1,6 @@
 [package]
 name = "server"
-version = "0.10.25"
+version = "0.10.26"
 edition = "2024"
 [lib]
 name = "server"
