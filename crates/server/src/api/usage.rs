@@ -233,6 +233,7 @@ pub async fn dashboard(
     let pending = db::pending_agent_count(&state.db).await.map_err(internal)?;
     let online = state.online.read().await;
 
+    let now = chrono::Utc::now().timestamp();
     let mut out = Vec::new();
     for p in &profiles {
         let used_secs = db::get_used_seconds_for_profile_today(&state.db, p.id, &today_str)
@@ -242,6 +243,9 @@ pub async fn dashboard(
         let limit_min = limits.iter().find(|l| l.day_of_week == dow).map(|l| l.allowed_minutes);
         let used_min = (used_secs / 60) as i32;
         let remaining = limit_min.map(|l| (l + adj - used_min).max(0));
+        // #28: a parent's lock locks regardless of time, same as /status
+        let parent_lock = db::active_parent_lock(&state.db, p.id, now).await.map_err(internal)?;
+        let enforce = if remaining.map(|r| r <= 0).unwrap_or(false) || parent_lock.is_some() { "lock" } else { "allow" };
 
         let agent_users = db::get_agent_users_for_profile(&state.db, p.id).await.map_err(internal)?;
         let agents_total = agent_users.iter().map(|u| u.agent_id).collect::<std::collections::HashSet<_>>().len();
@@ -258,7 +262,8 @@ pub async fn dashboard(
             "remaining_minutes": remaining,
             "limit_minutes": limit_min,
             "used_minutes": used_min,
-            "enforce": if remaining.map(|r| r <= 0).unwrap_or(false) { "lock" } else { "allow" },
+            "enforce": enforce,
+            "parent_lock": parent_lock.map(|l| serde_json::json!({ "until": l.until })),
             "agents_online": agents_online,
             "agents_total": agents_total,
         }));
