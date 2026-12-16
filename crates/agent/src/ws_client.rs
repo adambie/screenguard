@@ -12,6 +12,17 @@ use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest, t
 
 const BACKOFF_STEPS: &[u64] = &[5, 10, 30, 60, 120, 300];
 
+/// A connection must stay up this long before the backoff starts over. A server
+/// that accepts the WebSocket and then drops it straight away (cloud: unknown or
+/// unactivated `cloud_account`) used to reset the backoff on every attempt, so a
+/// misconfigured agent reconnected every 5 s forever.
+const STABLE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Backoff index to use after a connection that stayed up for `uptime`.
+fn backoff_after_connection(idx: usize, uptime: std::time::Duration) -> usize {
+    if uptime >= STABLE_AFTER { 0 } else { idx }
+}
+
 #[derive(Debug, Clone)]
 pub enum ConnectionEvent {
     Connected,
@@ -36,7 +47,7 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
             match connect_authenticated(&server_url, &auth_token).await {
                 Ok((mut write, mut read)) => {
                     tracing::info!("WebSocket connected to {server_url}");
-                    backoff_idx = 0;
+                    let connected_at = std::time::Instant::now();
                     let _ = connection_tx.send(ConnectionEvent::Connected).await;
 
                     loop {
@@ -78,6 +89,18 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
                     }
 
                     let _ = connection_tx.send(ConnectionEvent::Disconnected).await;
+
+                    let uptime = connected_at.elapsed();
+                    backoff_idx = backoff_after_connection(backoff_idx, uptime);
+                    if uptime < STABLE_AFTER {
+                        tracing::warn!(
+                            "Server closed the connection {}s after connecting. If this computer \
+                             uses ScreenGuard Cloud, check that cloud_account in \
+                             /etc/screenguard/agent.toml is the email you signed up with \
+                             (and that the account is activated).",
+                            uptime.as_secs()
+                        );
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("WebSocket connection failed: {e}");
@@ -155,4 +178,27 @@ pub async fn send<T: serde::Serialize>(
     let msg = WssMessage::new(msg_type, payload)?;
     tx.send(msg).await.context("WebSocket send channel closed")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn short_lived_connection_keeps_backing_off() {
+        // Rejected right after connecting: the delay keeps growing to the cap.
+        let mut idx = 0;
+        for _ in 0..10 {
+            idx = backoff_after_connection(idx, Duration::from_millis(200));
+            idx = (idx + 1).min(BACKOFF_STEPS.len() - 1);
+        }
+        assert_eq!(BACKOFF_STEPS[idx], 300);
+    }
+
+    #[test]
+    fn stable_connection_resets_backoff() {
+        assert_eq!(backoff_after_connection(5, Duration::from_secs(61)), 0);
+        assert_eq!(backoff_after_connection(5, Duration::from_secs(59)), 5);
+    }
 }

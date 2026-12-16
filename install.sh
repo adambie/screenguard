@@ -60,6 +60,12 @@ confirm() {
 need_cmd curl
 need_cmd systemctl
 
+# The website and docs show the install command with a placeholder address;
+# a copy-pasted placeholder makes the agent knock on the cloud forever unnoticed.
+is_placeholder_email() {
+    [[ ${1,,} =~ @(.+\.)?example\.(com|org|net)$ ]]
+}
+
 MODE="install"
 DB_URL=""
 CLOUD_ACCOUNT=""
@@ -70,7 +76,9 @@ for arg in "$@"; do
         --db-url=*)  DB_URL="${arg#--db-url=}" ;;
         --cloud-account=*)
             CLOUD_ACCOUNT="${arg#--cloud-account=}"
-            [[ $CLOUD_ACCOUNT == *@* ]] || error "--cloud-account expects an email address, got: ${CLOUD_ACCOUNT}"
+            [[ $CLOUD_ACCOUNT == *@* ]] || error "--cloud-account expects the email you signed up to ScreenGuard Cloud with, got: ${CLOUD_ACCOUNT}"
+            is_placeholder_email "$CLOUD_ACCOUNT" \
+                && error "--cloud-account=${CLOUD_ACCOUNT} is the example from the instructions. Replace it with the email you signed up to ScreenGuard Cloud with."
             ;;
         --help|-h)
             echo "Usage: sudo bash install.sh [--update | --uninstall] [--db-url=<postgres://...>] [--cloud-account=<email>]"
@@ -378,6 +386,9 @@ elif [[ ${INSTALL_AGENT:-0} -eq 1 && ${INSTALL_SERVER:-0} -eq 0 ]]; then
                     warn "Account cannot be empty"
                 elif [[ $CLOUD_ACCOUNT != *@* ]]; then
                     warn "That doesn't look like an email address"
+                    CLOUD_ACCOUNT=""
+                elif is_placeholder_email "$CLOUD_ACCOUNT"; then
+                    warn "That's the example address. Enter the email you signed up with."
                     CLOUD_ACCOUNT=""
                 else
                     SERVER_URL=""; break

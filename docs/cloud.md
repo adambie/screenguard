@@ -13,7 +13,7 @@ account was **signed up** with (parents added later under *Settings → Users* a
 
 ```bash
 curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh \
-  | sudo bash -s -- --cloud-account=you@example.com
+  | sudo bash -s -- --cloud-account=YOUR-SIGNUP-EMAIL
 ```
 
 The interactive installer offers the same: choose **Agent only**, then **Cloud account** when it asks how to reach the server. Either way it writes `/etc/screenguard/agent.toml` with `cloud_account` set (an existing `agent.toml` is not modified — add the line by hand, see below). The installer ends by printing the computer's **pairing code**. In your account open **Agents**, click **Accept** on the computer and enter that code — the server will not accept it without one. The code changes every 5 minutes until accepted; show the current one any time with `sudo screenguard-agent --show-pairing-code`.
