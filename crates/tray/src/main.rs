@@ -97,8 +97,10 @@ impl TrayState {
             return Self::passive(lang);
         }
 
-        let elapsed = now_ts.saturating_sub(updated_at) as i64;
-        let effective = (remaining_seconds - elapsed).max(0);
+        // Whole minutes, no local countdown (#54): the server sends whole minutes
+        // on every heartbeat, so counting down from each update made the display
+        // jump back up to the full minute every ~10 s.
+        let effective = remaining_seconds.max(0);
 
         match enforce {
             "lock" => Self {
@@ -142,19 +144,22 @@ impl TrayState {
     }
 }
 
+/// The server's minutes are rounded up (used time is rounded down), so "10m"
+/// means more than 9 and at most 10 minutes left, and "1m" is the last minute:
+/// that one is shown as "<1m".
 fn fmt_remaining(secs: i64) -> String {
     if secs <= 0 {
         return "Time's up!".to_string();
     }
+    if secs <= 60 {
+        return "<1m".to_string();
+    }
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
-    let s = secs % 60;
     if h > 0 {
         format!("{h}h {m:02}m")
-    } else if m > 0 {
-        format!("{m}m {s:02}s")
     } else {
-        format!("{s}s")
+        format!("{m}m")
     }
 }
 
@@ -194,6 +199,7 @@ const GLYPHS: &[(char, [u8; FONT_H])] = &[
     ('U', [0b1010, 0b1010, 0b1010, 0b1010, 0b0110]),
     ('L', [0b1000, 0b1000, 0b1000, 0b1000, 0b1110]),
     ('!', [0b0100, 0b0100, 0b0100, 0b0000, 0b0100]),
+    ('<', [0b0010, 0b0100, 0b1000, 0b0100, 0b0010]),
     (' ', [0b0000, 0b0000, 0b0000, 0b0000, 0b0000]),
 ];
 
@@ -655,22 +661,39 @@ mod tests {
 
     #[test]
     fn short_remaining_shows_minutes() {
-        let s = state(45 * 60 + 30, "allow", Some(true));
-        assert_eq!(s.title, "45m 30s");
+        let s = state(45 * 60, "allow", Some(true));
+        assert_eq!(s.title, "45m");
         assert_eq!(pixmap_label(&s), "45m");
     }
 
     #[test]
-    fn elapsed_time_since_update_is_subtracted() {
-        let s = TrayState::from_values(3600, "allow", NOW - 60, "en", Some(true), NOW);
-        assert_eq!(s.title, "59m 00s");
+    fn no_local_countdown_between_updates() {
+        // #54: an update 60 s old still shows what it said, so the next update
+        // with the same minutes cannot make the display jump back up.
+        let s = TrayState::from_values(10 * 60, "allow", NOW - 60, "en", Some(true), NOW);
+        assert_eq!(s.title, "10m");
+    }
+
+    #[test]
+    fn last_minute_shows_less_than_a_minute() {
+        let s = state(60, "warn", Some(true));
+        assert_eq!(s.title, "<1m");
+        assert_eq!(s.tooltip, "Warning — <1m remaining");
+        assert_eq!(pixmap_label(&s), "<1m");
+        assert_eq!(state(2 * 60, "warn", Some(true)).title, "2m");
+    }
+
+    #[test]
+    fn hours_keep_minutes() {
+        assert_eq!(state(3600 + 5 * 60, "allow", Some(true)).title, "1h 05m");
+        assert_eq!(state(3600, "allow", Some(true)).title, "1h 00m");
     }
 
     #[test]
     fn warn_state() {
         let s = state(5 * 60, "warn", Some(true));
         assert_eq!(s.icon_name, "dialog-warning");
-        assert_eq!(s.tooltip, "Warning — 5m 00s remaining");
+        assert_eq!(s.tooltip, "Warning — 5m remaining");
     }
 
     #[test]
