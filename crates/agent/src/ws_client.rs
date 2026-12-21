@@ -30,6 +30,18 @@ const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 /// until then waited for server answers instead of enforcing offline.
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
+/// Longest wait between attempts while the server cannot be reached at all (no
+/// network, server down). Only a server that accepts the connection and drops
+/// it again backs off all the way to 300 s: waiting that long after a failed
+/// connect kept the agent offline for up to 5 minutes after the wifi came back.
+const MAX_RETRY_WHILE_UNREACHABLE: u64 = 30;
+
+/// Seconds to wait before the next attempt.
+fn retry_delay(idx: usize, connect_failed: bool) -> u64 {
+    let delay = BACKOFF_STEPS[idx.min(BACKOFF_STEPS.len() - 1)];
+    if connect_failed { delay.min(MAX_RETRY_WHILE_UNREACHABLE) } else { delay }
+}
+
 /// Backoff index to use after a connection that stayed up for `uptime`.
 fn backoff_after_connection(idx: usize, uptime: std::time::Duration) -> usize {
     if uptime >= STABLE_AFTER { 0 } else { idx }
@@ -56,8 +68,10 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
         let mut backoff_idx = 0usize;
 
         loop {
+            let connect_failed;
             match connect_authenticated(&server_url, &auth_token).await {
                 Ok((mut write, mut read)) => {
+                    connect_failed = false;
                     tracing::info!("WebSocket connected to {server_url}");
                     let connected_at = std::time::Instant::now();
                     let _ = connection_tx.send(ConnectionEvent::Connected).await;
@@ -144,11 +158,12 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
                     }
                 }
                 Err(e) => {
+                    connect_failed = true;
                     tracing::warn!("WebSocket connection failed: {e}");
                 }
             }
 
-            let delay = BACKOFF_STEPS[backoff_idx.min(BACKOFF_STEPS.len() - 1)];
+            let delay = retry_delay(backoff_idx, connect_failed);
             tracing::info!("Reconnecting in {delay}s...");
             tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
             backoff_idx = (backoff_idx + 1).min(BACKOFF_STEPS.len() - 1);
@@ -284,6 +299,23 @@ mod tests {
         let other = WssMessage::new("lock_now", &serde_json::Value::Null).unwrap().to_json().unwrap();
         assert!(!is_pong(&other));
         assert!(!is_pong("not json"));
+    }
+
+    #[test]
+    fn unreachable_server_is_retried_at_least_every_30s() {
+        let mut idx = 0;
+        let mut delays = Vec::new();
+        for _ in 0..8 {
+            delays.push(retry_delay(idx, true));
+            idx = (idx + 1).min(BACKOFF_STEPS.len() - 1);
+        }
+        assert_eq!(delays, vec![5, 10, 30, 30, 30, 30, 30, 30]);
+    }
+
+    #[test]
+    fn rejecting_server_still_backs_off_to_300s() {
+        assert_eq!(retry_delay(BACKOFF_STEPS.len() - 1, false), 300);
+        assert_eq!(retry_delay(1, false), 10);
     }
 
     #[test]
