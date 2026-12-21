@@ -18,6 +18,18 @@ const BACKOFF_STEPS: &[u64] = &[5, 10, 30, 60, 120, 300];
 /// misconfigured agent reconnected every 5 s forever.
 const STABLE_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How often the agent pings the server. The server answers every ping (a
+/// WebSocket Pong plus a `pong` text message), so a live connection never goes
+/// quiet for long.
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// With nothing received for this long the connection counts as dead (#53).
+/// When the network drops (wifi off, cable out) the kernel keeps the socket
+/// open and writes keep succeeding into its buffer: without this the agent
+/// noticed only when TCP gave up retransmitting, about 16 minutes later, and
+/// until then waited for server answers instead of enforcing offline.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// Backoff index to use after a connection that stayed up for `uptime`.
 fn backoff_after_connection(idx: usize, uptime: std::time::Duration) -> usize {
     if uptime >= STABLE_AFTER { 0 } else { idx }
@@ -50,12 +62,29 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
                     let connected_at = std::time::Instant::now();
                     let _ = connection_tx.send(ConnectionEvent::Connected).await;
 
+                    let mut ping = tokio::time::interval(PING_INTERVAL);
+                    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut last_received = tokio::time::Instant::now();
+
                     loop {
                         tokio::select! {
+                            _ = ping.tick() => {
+                                if last_received.elapsed() >= READ_TIMEOUT {
+                                    tracing::warn!(
+                                        "Nothing received from the server for {}s, treating the connection as lost",
+                                        last_received.elapsed().as_secs()
+                                    );
+                                    break;
+                                }
+                                if !send_within(&mut write, Message::Ping(Vec::new())).await {
+                                    tracing::warn!("WebSocket ping failed, reconnecting");
+                                    break;
+                                }
+                            }
                             Some(msg) = outbound_rx.recv() => {
                                 match msg.to_json() {
                                     Ok(json) => {
-                                        if write.send(Message::Text(json)).await.is_err() {
+                                        if !send_within(&mut write, Message::Text(json)).await {
                                             tracing::warn!("WebSocket write failed, reconnecting");
                                             break;
                                         }
@@ -64,15 +93,21 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
                                 }
                             }
                             msg = read.next() => {
+                                if matches!(msg, Some(Ok(_))) {
+                                    last_received = tokio::time::Instant::now();
+                                }
                                 match msg {
                                     Some(Ok(Message::Text(text))) => {
+                                        if is_pong(&text) {
+                                            continue;
+                                        }
                                         match parse_server_message(&text) {
                                             Ok(parsed) => { let _ = inbound_tx.send(parsed).await; }
                                             Err(e) => tracing::warn!("Failed to parse server message: {e}"),
                                         }
                                     }
                                     Some(Ok(Message::Ping(data))) => {
-                                        let _ = write.send(Message::Pong(data)).await;
+                                        let _ = send_within(&mut write, Message::Pong(data)).await;
                                     }
                                     Some(Ok(Message::Close(_))) | None => {
                                         tracing::warn!("WebSocket connection closed, reconnecting");
@@ -137,6 +172,23 @@ async fn connect_authenticated(
     Ok(stream.split())
 }
 
+/// A write that cannot finish within this time means the connection is dead.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Send one message; false when it failed or did not finish in time. A dead
+/// socket whose send buffer is full would otherwise block the loop forever.
+async fn send_within(
+    write: &mut (impl SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
+    msg: Message,
+) -> bool {
+    matches!(tokio::time::timeout(WRITE_TIMEOUT, write.send(msg)).await, Ok(Ok(())))
+}
+
+/// The server's text reply to our pings: only keeps the connection alive.
+fn is_pong(text: &str) -> bool {
+    WssMessage::from_json(text).map(|m| m.msg_type == "pong").unwrap_or(false)
+}
+
 fn parse_server_message(text: &str) -> Result<ServerMessage> {
     let envelope = WssMessage::from_json(text)?;
     let msg = match envelope.msg_type.as_str() {
@@ -194,6 +246,15 @@ mod tests {
             idx = (idx + 1).min(BACKOFF_STEPS.len() - 1);
         }
         assert_eq!(BACKOFF_STEPS[idx], 300);
+    }
+
+    #[test]
+    fn server_pong_is_recognised() {
+        let pong = WssMessage::new("pong", &serde_json::Value::Null).unwrap().to_json().unwrap();
+        assert!(is_pong(&pong));
+        let other = WssMessage::new("lock_now", &serde_json::Value::Null).unwrap().to_json().unwrap();
+        assert!(!is_pong(&other));
+        assert!(!is_pong("not json"));
     }
 
     #[test]
