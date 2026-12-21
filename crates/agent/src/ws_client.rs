@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use common::messages::{
     ConfigPush, ConfigReload, FetchLogs, LockNow, NotifyUser, PairingAccepted, RemainingUpdate,
     ServerMessage, Unpair, UpdateAgent, MSG_CONFIG_PUSH, MSG_CONFIG_RELOAD, MSG_FETCH_LOGS,
-    MSG_LOCK_NOW, MSG_NOTIFY_USER, MSG_PAIRING_ACCEPTED, MSG_REMAINING_UPDATE, MSG_UNPAIR,
+    MSG_AGENT_HELLO, MSG_LOCK_NOW, MSG_NOTIFY_USER, MSG_PAIRING_ACCEPTED, MSG_REMAINING_UPDATE, MSG_UNPAIR,
     MSG_UPDATE_AGENT,
 };
 use common::protocol::WssMessage;
@@ -65,6 +65,8 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
                     let mut ping = tokio::time::interval(PING_INTERVAL);
                     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     let mut last_received = tokio::time::Instant::now();
+                    // Nothing goes out before this connection's hello (see `wait_for_hello`).
+                    let mut hello_sent = false;
 
                     loop {
                         tokio::select! {
@@ -82,6 +84,10 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
                                 }
                             }
                             Some(msg) = outbound_rx.recv() => {
+                                if wait_for_hello(&mut hello_sent, &msg.msg_type) {
+                                    tracing::debug!("Dropping {} queued before the hello", msg.msg_type);
+                                    continue;
+                                }
                                 match msg.to_json() {
                                     Ok(json) => {
                                         if !send_within(&mut write, Message::Text(json)).await {
@@ -184,6 +190,19 @@ async fn send_within(
     matches!(tokio::time::timeout(WRITE_TIMEOUT, write.send(msg)).await, Ok(Ok(())))
 }
 
+/// True when `msg_type` must be dropped because this connection's hello has not
+/// gone out yet. The server closes a connection whose first message is not the
+/// hello, and messages queued earlier (a heartbeat from before a restart, when
+/// the agent still believed it was online, or from just before an outage) would
+/// otherwise go out first. Nothing is lost: the reconnect sequence sends today's
+/// usage total and the pending app requests again after the hello.
+fn wait_for_hello(hello_sent: &mut bool, msg_type: &str) -> bool {
+    if msg_type == MSG_AGENT_HELLO {
+        *hello_sent = true;
+    }
+    !*hello_sent
+}
+
 /// The server's text reply to our pings: only keeps the connection alive.
 fn is_pong(text: &str) -> bool {
     WssMessage::from_json(text).map(|m| m.msg_type == "pong").unwrap_or(false)
@@ -246,6 +265,16 @@ mod tests {
             idx = (idx + 1).min(BACKOFF_STEPS.len() - 1);
         }
         assert_eq!(BACKOFF_STEPS[idx], 300);
+    }
+
+    #[test]
+    fn messages_before_the_hello_are_dropped() {
+        let mut hello_sent = false;
+        assert!(wait_for_hello(&mut hello_sent, "heartbeat"));
+        assert!(wait_for_hello(&mut hello_sent, "app_request"));
+        assert!(!wait_for_hello(&mut hello_sent, MSG_AGENT_HELLO));
+        assert!(!wait_for_hello(&mut hello_sent, "heartbeat"));
+        assert!(!wait_for_hello(&mut hello_sent, "usage_sync"));
     }
 
     #[test]

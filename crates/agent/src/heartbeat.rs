@@ -416,6 +416,14 @@ impl HeartbeatLoop {
         match event {
             ConnectionEvent::Connected => {
                 tracing::info!("Connection established — running reconnect sequence");
+                {
+                    let db = self.db.lock().await;
+                    db.set_agent_mode(AgentMode::Online)?;
+                }
+                // The hello must be the first message on a connection: the server
+                // drops one that starts with anything else, and ws_client discards
+                // whatever is sent before it.
+                self.send_agent_hello().await?;
                 // requests sent while disconnected may be lost: ask again when the app runs
                 self.requested.clear();
                 for (key, req) in &self.outstanding_requests {
@@ -424,11 +432,6 @@ impl HeartbeatLoop {
                         tracing::warn!("Re-sending app request failed: {e}");
                     }
                 }
-                {
-                    let db = self.db.lock().await;
-                    db.set_agent_mode(AgentMode::Online)?;
-                }
-                self.send_agent_hello().await?;
                 self.send_usage_sync().await?;
                 self.send_user_list_update().await?;
                 if self.app_tracker.is_some() {
