@@ -28,6 +28,43 @@ const APP_USAGE_KEEP_DAYS: i64 = 35;
 const APP_SYNC_EVERY_TICKS: u64 = 12;
 /// App requests kept for re-sending until a parent decides.
 const MAX_OUTSTANDING_REQUESTS: usize = 50;
+/// After a program start: lets a burst of starts (wrappers, helpers) settle into
+/// one pass, and gives the launcher time to label the process with its app.
+const QUICK_PASS_DELAY: Duration = Duration::from_millis(300);
+/// While a background service of an app that may not run has no window yet:
+/// look again this often, this many times (then the regular scan carries on).
+const WINDOW_CHECK_EVERY: Duration = Duration::from_millis(250);
+const WINDOW_CHECKS: u32 = 20;
+/// How long a window is up before the app is closed.
+const WINDOW_SETTLE: Duration = Duration::from_millis(700);
+
+/// Shows app notices (closed, parents' decisions) in order, each taking the
+/// place of the child's previous one: GNOME shows one banner at a time and holds it while the user
+/// is idle, so separate notices queue up and keep popping up long after the
+/// child stopped.
+async fn app_notices(mut rx: tokio::sync::mpsc::UnboundedReceiver<(u32, String, String)>) {
+    let mut last: HashMap<u32, u32> = HashMap::new();
+    while let Some((uid, title, body)) = rx.recv().await {
+        let replaces = last.get(&uid).copied().unwrap_or(0);
+        match crate::dbus::send_replacing_notification(uid, &title, &body, replaces).await {
+            Ok(Some(id)) => {
+                last.insert(uid, id);
+            }
+            Ok(None) => {
+                last.remove(&uid);
+            }
+            Err(e) => tracing::warn!("App limit notification failed for uid={uid}: {e}"),
+        }
+    }
+}
+
+/// The next program start, or never when start events are unavailable.
+async fn next_exec(rx: &mut Option<tokio::sync::mpsc::Receiver<u32>>) -> Option<u32> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
 /// Entries per `app_usage_sync` message (a long offline period can pile up days).
 const APP_SYNC_CHUNK: usize = 500;
 
@@ -105,6 +142,17 @@ pub struct HeartbeatLoop {
     outstanding_requests: HashMap<(u32, String), common::messages::AppRequest>,
     /// Last seen app names, for decision notifications.
     app_names: HashMap<(u32, String), String>,
+    /// Apps the child asked the parents about, with their categories (to find
+    /// their group): the child is told once a parent lets them run. Kept across
+    /// reconnects, unlike `requested`.
+    awaiting: HashMap<(u32, String), Vec<String>>,
+    /// Managed uids as of the last app tick: program starts of others are ignored.
+    tracked_uids: HashSet<u32>,
+    /// pid → when it was first seen with a window (`WINDOW_SETTLE`).
+    window_seen: HashMap<u32, Instant>,
+    /// App-closed notices, shown one at a time per child (see `app_notices`).
+    app_notice_tx: tokio::sync::mpsc::UnboundedSender<(u32, String, String)>,
+    app_notice_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u32, String, String)>>,
 }
 
 impl HeartbeatLoop {
@@ -124,6 +172,7 @@ impl HeartbeatLoop {
         cloud_account: Option<String>,
         app_tracking: bool,
     ) -> Self {
+        let (app_notice_tx, app_notice_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             db,
             outbound_tx,
@@ -147,6 +196,11 @@ impl HeartbeatLoop {
             requested: HashSet::new(),
             outstanding_requests: HashMap::new(),
             app_names: HashMap::new(),
+            awaiting: HashMap::new(),
+            tracked_uids: HashSet::new(),
+            window_seen: HashMap::new(),
+            app_notice_tx,
+            app_notice_rx: Some(app_notice_rx),
         }
     }
 
@@ -174,6 +228,14 @@ impl HeartbeatLoop {
         let mut app_scan_ticker = tokio::time::interval(APP_SCAN_INTERVAL);
         app_scan_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut app_ticks: u64 = 0;
+        // a managed child started a program: one quick pass shortly after
+        let mut exec_rx = if self.app_tracker.is_some() { crate::exec_watch::start() } else { None };
+        if let Some(rx) = self.app_notice_rx.take() {
+            tokio::spawn(app_notices(rx));
+        }
+        let mut quick_at: Option<tokio::time::Instant> = None;
+        // a launch of a D-Bus app gets its window a moment after the start
+        let mut window_checks_left = 0u32;
         let mut last_date: NaiveDate = Local::now().date_naive();
 
         let mut active_since: HashMap<u32, Option<Instant>> = HashMap::new();
@@ -236,6 +298,26 @@ impl HeartbeatLoop {
                     self.maybe_rescan_users(&mut known_users).await?;
                 }
 
+                uid = next_exec(&mut exec_rx) => match uid {
+                    Some(uid) if self.tracked_uids.contains(&uid) => {
+                        window_checks_left = WINDOW_CHECKS;
+                        if quick_at.is_none() {
+                            quick_at = Some(tokio::time::Instant::now() + QUICK_PASS_DELAY);
+                        }
+                    }
+                    Some(_) => {}
+                    None => exec_rx = None,
+                },
+
+                _ = tokio::time::sleep_until(quick_at.unwrap_or_else(tokio::time::Instant::now)), if quick_at.is_some() => {
+                    quick_at = None;
+                    let waiting = self.quick_enforce(&session_states).await;
+                    if waiting > 0 && window_checks_left > 0 {
+                        window_checks_left -= 1;
+                        quick_at = Some(tokio::time::Instant::now() + WINDOW_CHECK_EVERY);
+                    }
+                }
+
                 _ = app_scan_ticker.tick(), if self.app_tracker.is_some() => {
                     self.track_app_usage(&session_states).await;
                     app_ticks += 1;
@@ -252,8 +334,8 @@ impl HeartbeatLoop {
 
     /// One per-app usage tick: scan, identify, add seconds to today's rows.
     /// Errors are logged and never stop the heartbeat loop.
-    async fn track_app_usage(&mut self, session_states: &SessionStates) {
-        let Some(tracker) = self.app_tracker.as_mut() else { return };
+    /// The managed users as the app tracker needs them.
+    async fn tracked_users(&self, session_states: &SessionStates) -> Vec<TrackedUser> {
         // Users this agent has locked (time is up) never count — see `send_heartbeat` (#30).
         let locked = self.locked_uids.lock().await.clone();
         let users: Vec<TrackedUser> = {
@@ -274,6 +356,28 @@ impl HeartbeatLoop {
                 })
                 .collect()
         };
+        users
+    }
+
+    /// Right after a managed child started a program: close it at once if it
+    /// may not run, instead of at the next scan. Counts no time.
+    async fn quick_enforce(&mut self, session_states: &SessionStates) -> usize {
+        let users = self.tracked_users(session_states).await;
+        let Some(tracker) = self.app_tracker.as_mut() else { return 0 };
+        let result = tracker.observe(&users);
+        for ((uid, app), shown) in &result.names {
+            self.app_names.insert((*uid, app.to_string()), shown.name.clone());
+        }
+        self.close_apps_over_limit(&users, &result).await
+    }
+
+    async fn track_app_usage(&mut self, session_states: &SessionStates) {
+        if self.app_tracker.is_none() {
+            return;
+        }
+        let users = self.tracked_users(session_states).await;
+        self.tracked_uids = users.iter().map(|u| u.uid).collect();
+        let Some(tracker) = self.app_tracker.as_mut() else { return };
         // ~2-6 ms of /proc reads (Phase 0, step 0.6): fine inline every 5 s.
         let result = tracker.tick(Instant::now(), &users);
         let today = Local::now().date_naive().to_string();
@@ -286,18 +390,35 @@ impl HeartbeatLoop {
         for ((uid, app), shown) in &result.names {
             self.app_names.insert((*uid, app.to_string()), shown.name.clone());
         }
+        self.announce_decisions(&users);
         // enforcement runs even when nothing was counted (screen locked, idle)
         self.close_apps_over_limit(&users, &result).await;
     }
 
-    /// Closes apps whose group has no time left today (or is blocked).
-    async fn close_apps_over_limit(&mut self, users: &[TrackedUser], result: &crate::app_usage::TickResult) {
+    /// Closes apps whose group has no time left today (or is blocked). Returns
+    /// how many background services of such apps wait for a window.
+    async fn close_apps_over_limit(&mut self, users: &[TrackedUser], result: &crate::app_usage::TickResult) -> usize {
         use crate::app_enforce::Reason;
         let managed: HashSet<u32> = users.iter().map(|u| u.uid).collect();
         let groups: HashMap<u32, Vec<common::models::AppGroupConfig>> = users.iter().map(|u| (u.uid, u.groups.clone())).collect();
         let approval: HashMap<u32, common::models::AppApprovalConfig> =
             users.iter().filter_map(|u| Some((u.uid, u.approval.clone()?))).collect();
-        let targets = crate::app_enforce::targets(&result.procs, &self.group_status, &groups, &approval, &result.names, &managed);
+        // a window counts once it has been there a moment: GNOME has it on
+        // screen by then (closed earlier, GNOME keeps waiting for it)
+        let now = Instant::now();
+        let alive: HashSet<u32> = result.procs.iter().map(|p| p.pid).collect();
+        self.window_seen.retain(|pid, _| alive.contains(pid));
+        let seen = std::cell::RefCell::new(&mut self.window_seen);
+        let settled = |pid: u32| {
+            if !crate::app_enforce::shows_window(pid) {
+                return false;
+            }
+            let mut seen = seen.borrow_mut();
+            let since = *seen.entry(pid).or_insert(now);
+            now.duration_since(since) >= WINDOW_SETTLE
+        };
+        let selection = crate::app_enforce::select(&result.procs, &self.group_status, &groups, &approval, &result.names, &managed, &settled);
+        let targets = selection.targets;
 
         // ask the parents, once per app per connection (the server ignores repeats);
         // while offline, queue the request for the reconnect
@@ -317,6 +438,9 @@ impl HeartbeatLoop {
             if self.outstanding_requests.len() < MAX_OUTSTANDING_REQUESTS {
                 self.outstanding_requests.insert((t.uid, t.key.clone()), req.clone());
             }
+            if self.awaiting.len() < MAX_OUTSTANDING_REQUESTS {
+                self.awaiting.insert((t.uid, t.key.clone()), req.categories.clone());
+            }
             if online && let Err(e) = ws_client::send(&self.outbound_tx, common::messages::MSG_APP_REQUEST, &req).await {
                 tracing::warn!("Sending app request failed: {e}");
                 self.requested.remove(&(t.uid, t.key.clone()));
@@ -332,6 +456,10 @@ impl HeartbeatLoop {
                     crate::i18n::notif_app_needs_approval_body(lang, &n.app_name),
                 ),
                 Reason::Denied => (crate::i18n::notif_app_denied_title(lang).to_string(), crate::i18n::notif_app_closed_body(lang, &n.app_name)),
+                Reason::Waiting => (
+                    crate::i18n::notif_app_needs_approval_title(lang).to_string(),
+                    crate::i18n::notif_app_waiting_body(lang, &n.app_name),
+                ),
                 Reason::Blocked => {
                     (crate::i18n::notif_group_blocked_title(lang, &n.group_name), crate::i18n::notif_app_closed_body(lang, &n.app_name))
                 }
@@ -344,12 +472,31 @@ impl HeartbeatLoop {
                 }
             };
             tracing::info!("uid={}: app limit — {title}: {body}", n.uid);
-            let uid = n.uid;
-            tokio::spawn(async move {
-                if let Err(e) = crate::dbus::send_desktop_notification(uid, &title, &body).await {
-                    tracing::warn!("App limit notification failed for uid={uid}: {e}");
-                }
-            });
+            let _ = self.app_notice_tx.send((n.uid, title, body));
+        }
+        selection.waiting_for_window
+    }
+
+    /// Tells the child about a parent's decision on an app it asked for — only
+    /// once the app may really run (see `app_enforce::decided`).
+    fn announce_decisions(&mut self, users: &[TrackedUser]) {
+        use crate::app_enforce::Decision;
+        if self.awaiting.is_empty() {
+            return;
+        }
+        let approval: HashMap<u32, Option<common::models::AppApprovalConfig>> = users.iter().map(|u| (u.uid, u.approval.clone())).collect();
+        let groups: HashMap<u32, Vec<common::models::AppGroupConfig>> = users.iter().map(|u| (u.uid, u.groups.clone())).collect();
+        for ((uid, app), decision) in crate::app_enforce::decided(&self.awaiting, &approval, &groups, &self.group_status) {
+            self.awaiting.remove(&(uid, app.clone()));
+            let lang = users.iter().find(|u| u.uid == uid).map_or("en", |u| u.language.as_str());
+            let name = self.app_names.get(&(uid, app.clone())).cloned().unwrap_or_else(|| app.split_once(':').map_or(app.as_str(), |(_, n)| n).to_string());
+            let (title, body) = match decision {
+                Decision::Allowed => (crate::i18n::notif_app_approved_title(lang).to_string(), crate::i18n::notif_app_approved_body(lang, &name)),
+                Decision::Denied => (crate::i18n::notif_app_denied_title(lang).to_string(), crate::i18n::notif_app_denied_body(lang, &name)),
+                Decision::Dropped => continue,
+            };
+            tracing::info!("uid={uid}: parent decided on {app}: {decision:?}");
+            let _ = self.app_notice_tx.send((uid, title, body));
         }
     }
 
@@ -549,15 +696,9 @@ impl HeartbeatLoop {
                     }).collect()
                 };
 
-                let (old_groups, old_approval): (
-                    HashMap<u32, Vec<common::models::AppGroupConfig>>,
-                    HashMap<u32, Option<common::models::AppApprovalConfig>>,
-                ) = {
+                let old_groups: HashMap<u32, Vec<common::models::AppGroupConfig>> = {
                     let db = self.db.lock().await;
-                    (
-                        push.users.iter().map(|u| (u.local_uid, db.get_cached_app_groups(u.local_uid).unwrap_or_default())).collect(),
-                        push.users.iter().map(|u| (u.local_uid, db.get_cached_app_approval(u.local_uid).unwrap_or_default())).collect(),
-                    )
+                    push.users.iter().map(|u| (u.local_uid, db.get_cached_app_groups(u.local_uid).unwrap_or_default())).collect()
                 };
 
                 {
@@ -573,38 +714,6 @@ impl HeartbeatLoop {
                             .retain(|(uid, app), _| *uid != u.local_uid || !(a.approved.contains(app) || a.denied.contains(app)));
                     } else {
                         self.outstanding_requests.retain(|(uid, _), _| *uid != u.local_uid); // mode turned off
-                    }
-                }
-
-                // Tell the child about a parent's decision on an app it asked for.
-                for u in &push.users {
-                    let (Some(old), Some(new)) = (old_approval.get(&u.local_uid).cloned().flatten(), u.app_approval.as_ref()) else {
-                        continue;
-                    };
-                    let lang = u.language.clone();
-                    let name = |app: &str| self.app_names.get(&(u.local_uid, app.to_string())).cloned().unwrap_or_else(|| app.split_once(':').map_or(app, |(_, n)| n).to_string());
-                    let decided: Vec<(String, bool)> = new
-                        .approved
-                        .iter()
-                        .filter(|a| !old.approved.contains(a))
-                        .map(|a| (a.clone(), true))
-                        .chain(new.denied.iter().filter(|a| !old.denied.contains(a)).map(|a| (a.clone(), false)))
-                        .collect();
-                    for (app, ok) in decided {
-                        // only apps the child asked for on this connection, not "allowed in advance"
-                        if !self.requested.remove(&(u.local_uid, app.clone())) {
-                            continue;
-                        }
-                        let (title, body) = if ok {
-                            (crate::i18n::notif_app_approved_title(&lang).to_string(), crate::i18n::notif_app_approved_body(&lang, &name(&app)))
-                        } else {
-                            (crate::i18n::notif_app_denied_title(&lang).to_string(), name(&app))
-                        };
-                        let uid = u.local_uid;
-                        tracing::info!("uid={uid}: parent decided on {app}: {}", if ok { "approved" } else { "denied" });
-                        tokio::spawn(async move {
-                            let _ = crate::dbus::send_desktop_notification(uid, &title, &body).await;
-                        });
                     }
                 }
 

@@ -190,7 +190,11 @@ pub async fn config(pool: &DbPool, profile_id: Uuid) -> Result<Option<common::mo
     }
     let all = list(pool, profile_id).await?;
     let pick = |f: fn(&str) -> bool| all.iter().filter(|a| f(&a.status)).map(|a| a.app_id.clone()).collect::<Vec<_>>();
-    Ok(Some(common::models::AppApprovalConfig { approved: pick(|s| s != "denied"), denied: pick(|s| s == "denied") }))
+    Ok(Some(common::models::AppApprovalConfig {
+        approved: pick(|s| s != "denied"),
+        denied: pick(|s| s == "denied"),
+        pending: Some(pick(|s| s == "pending")),
+    }))
 }
 
 /// Migration v17: every profile gets a Blocked group; apps denied before go
@@ -244,6 +248,8 @@ mod tests {
         assert_eq!(group("steam:1091500").await, Some(blocked.clone())); // not Games (steam:)
         // known to the agent: the Blocked group keeps it closed, not the approval list
         assert!(config(&pool, profile).await.unwrap().unwrap().approved.contains(&"steam:1091500".to_string()));
+        // ...and told apart as waiting for the parents (older agents ignore this)
+        assert_eq!(config(&pool, profile).await.unwrap().unwrap().pending, Some(vec!["steam:1091500".to_string()]));
         assert_eq!(pending_all(&pool).await.unwrap().len(), 1);
         set_mode(&pool, profile, false).await.unwrap(); // still blocked with the mode off: still shown
         assert_eq!(pending_all(&pool).await.unwrap().len(), 1);
@@ -252,6 +258,7 @@ mod tests {
         // keep it blocked: the notice goes, the app stays in Blocked
         decide(&pool, profile, "steam:1091500", false).await.unwrap();
         assert!(pending_all(&pool).await.unwrap().is_empty());
+        assert_eq!(config(&pool, profile).await.unwrap().unwrap().pending, Some(vec![]));
         assert_eq!(group("steam:1091500").await, Some(blocked.clone()));
         // allow it after all: back to where its rules put it (Games)
         decide(&pool, profile, "steam:1091500", true).await.unwrap();

@@ -1239,7 +1239,7 @@ mod tests {
         assert!(db.get_cached_app_groups(1001).unwrap().is_empty());
         assert!(db.get_cached_app_approval(1000).unwrap().is_none()); // mode off
         let mut cfg = user_config(1000, false);
-        cfg.app_approval = Some(common::models::AppApprovalConfig { approved: vec!["desktop:firefox".into()], denied: vec![] });
+        cfg.app_approval = Some(common::models::AppApprovalConfig { approved: vec!["desktop:firefox".into()], ..Default::default() });
         db.apply_config_push(&[cfg]).unwrap();
         assert_eq!(db.get_cached_app_approval(1000).unwrap().unwrap().approved, vec!["desktop:firefox"]);
         // a later push without the user drops its groups

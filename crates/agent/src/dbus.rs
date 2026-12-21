@@ -660,17 +660,53 @@ pub async fn send_desktop_notification(uid: u32, summary: &str, body: &str) -> R
     Ok(())
 }
 
+/// Like `send_desktop_notification`, but closing the notification `replaces`
+/// (0: none) first and returning the new one's id, so a run of notices about
+/// the same thing shows only the latest instead of queueing up behind each other.
+pub async fn send_replacing_notification(uid: u32, summary: &str, body: &str, replaces: u32) -> Result<Option<u32>> {
+    let socket = format!("/run/user/{uid}/bus");
+    if !std::path::Path::new(&socket).exists() {
+        tracing::debug!("No session bus for uid={uid}, skipping notification");
+        return Ok(None);
+    }
+    let exe = std::env::current_exe().context("Cannot determine agent executable path")?;
+    let gid = lookup_gid_for_uid(uid).unwrap_or(uid);
+    let child = tokio::process::Command::new(&exe)
+        .arg("--notify")
+        .arg(summary)
+        .arg(body)
+        .arg(replaces.to_string())
+        .env_clear()
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{uid}/bus"))
+        .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
+        .uid(uid)
+        .gid(gid)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), child)
+        .await
+        .context("notification helper timed out")??;
+    Ok(String::from_utf8_lossy(&out.stdout).lines().last().and_then(|l| l.trim().parse().ok()))
+}
+
 /// Called when the agent binary is invoked with `--notify`.
 /// At this point the process is already running as the target user, so the session
 /// bus connection uses the correct peer credentials.
-pub async fn notify_as_current_user(summary: &str, body: &str) -> Result<()> {
+/// Shows a notification and returns its id. `previous` (0: none) is closed
+/// first rather than updated in place: GNOME shows no new banner for an update
+/// of a notification whose banner was already shown, but closing it also takes
+/// it out of the banner queue, so a run of notices never piles up.
+pub async fn notify_as_current_user(summary: &str, body: &str, previous: u32) -> Result<u32> {
     let conn = zbus::Connection::session().await?;
     let proxy = NotificationsProxy::new(&conn).await?;
+    if previous != 0 {
+        let _ = proxy.close_notification(previous).await; // already gone: fine
+    }
     let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-    let _ = proxy
+    Ok(proxy
         .notify("ScreenGuard", 0, "dialog-information", summary, body, &[], hints, 5000)
-        .await;
-    Ok(())
+        .await?)
 }
 
 fn lookup_gid_for_uid(uid: u32) -> Option<u32> {
@@ -706,6 +742,8 @@ trait Notifications {
         hints: HashMap<&str, zbus::zvariant::Value<'_>>,
         expire_timeout: i32,
     ) -> zbus::Result<u32>;
+
+    fn close_notification(&self, id: u32) -> zbus::Result<()>;
 }
 
 #[cfg(test)]

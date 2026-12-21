@@ -94,6 +94,8 @@ pub struct AppTracker {
     scanner: ProcScanner,
     catalogs: CatalogCache,
     accounting: AppAccounting,
+    /// `app_enforce::shows_window`, replaceable in tests.
+    shows_window: fn(u32) -> bool,
 }
 
 /// A managed user as the tracker needs it.
@@ -111,13 +113,43 @@ pub struct TrackedUser {
 
 impl AppTracker {
     pub fn new() -> Self {
-        Self { scanner: ProcScanner::new(), catalogs: CatalogCache::new(), accounting: AppAccounting::new(SCAN_INTERVAL) }
+        Self {
+            scanner: ProcScanner::new(),
+            catalogs: CatalogCache::new(),
+            accounting: AppAccounting::new(SCAN_INTERVAL),
+            shows_window: crate::app_enforce::shows_window,
+        }
     }
 
+    /// One accounting tick: what runs, plus the seconds it gets.
     pub fn tick(&mut self, now: Instant, users: &[TrackedUser]) -> TickResult {
-        let uids: HashSet<u32> = users.iter().map(|u| u.uid).collect();
+        let mut result = self.observe(users);
         let counting: HashSet<u32> = users.iter().filter(|u| u.counting).map(|u| u.uid).collect();
+        let active: HashSet<u32> = result.running.keys().copied().collect();
+        let secs = self.accounting.seconds(now, &counting, &active);
+        for user in users {
+            let (Some(&s), Some(apps)) = (secs.get(&user.uid), result.running.get(&user.uid)) else { continue };
+            result.add.extend(apps.iter().map(|a| (user.uid, a.clone(), s)));
+            // each running app's one group gets the tick, once per group
+            let order: Vec<(&str, &[common::apps::GroupRule])> = user.groups.iter().map(|g| (g.id.as_str(), g.rules.as_slice())).collect();
+            let mut counted: BTreeSet<&str> = BTreeSet::new();
+            for a in apps {
+                let cats = result.names.get(&(user.uid, a.clone())).map(|n| n.categories.as_slice()).unwrap_or(&[]);
+                if let Some(g) = common::apps::assign_group(&order, &a.to_string(), cats) {
+                    counted.insert(g);
+                }
+            }
+            result.add_groups.extend(counted.into_iter().map(|g| (user.uid, g.to_string(), s)));
+        }
+        result
+    }
+
+    /// What runs right now, without counting any time: for the quick
+    /// enforcement pass right after a program started.
+    pub fn observe(&mut self, users: &[TrackedUser]) -> TickResult {
+        let uids: HashSet<u32> = users.iter().map(|u| u.uid).collect();
         let procs = self.scanner.scan(&uids);
+        let now_ticks = crate::app_scan::uptime_ticks();
 
         let mut running: HashMap<u32, BTreeSet<AppId>> = HashMap::new();
         let mut result = TickResult::default();
@@ -140,33 +172,22 @@ impl AppTracker {
                     pid,
                     ppid: p.ppid,
                     autostart: id.launch == Launch::Autostart,
+                    service: p.argv.iter().any(|a| a == "--gapplication-service"),
+                    age: crate::app_scan::age(p.start_ticks, now_ticks),
                     start_ticks: p.start_ticks,
                     uid: p.uid,
                     app_id: id.app_id.clone(),
                     comm: p.comm.clone(),
                     exe: p.exe.clone(),
                 });
-                if id.launch == Launch::App {
-                    // autostarted apps are not counted (decision log)
+                // autostarted apps are not counted (decision log); neither is a
+                // background D-Bus service without a window: GNOME keeps those
+                // around for search results, the child isn't using the app
+                let service = p.argv.iter().any(|a| a == "--gapplication-service");
+                if id.launch == Launch::App && (!service || (self.shows_window)(pid)) {
                     running.entry(user.uid).or_default().insert(id.app_id);
                 }
             }
-        }
-        let active: HashSet<u32> = running.keys().copied().collect();
-        let secs = self.accounting.seconds(now, &counting, &active);
-        for user in users {
-            let (Some(&s), Some(apps)) = (secs.get(&user.uid), running.get(&user.uid)) else { continue };
-            result.add.extend(apps.iter().map(|a| (user.uid, a.clone(), s)));
-            // each running app's one group gets the tick, once per group
-            let order: Vec<(&str, &[common::apps::GroupRule])> = user.groups.iter().map(|g| (g.id.as_str(), g.rules.as_slice())).collect();
-            let mut counted: BTreeSet<&str> = BTreeSet::new();
-            for a in apps {
-                let cats = result.names.get(&(user.uid, a.clone())).map(|n| n.categories.as_slice()).unwrap_or(&[]);
-                if let Some(g) = common::apps::assign_group(&order, &a.to_string(), cats) {
-                    counted.insert(g);
-                }
-            }
-            result.add_groups.extend(counted.into_iter().map(|g| (user.uid, g.to_string(), s)));
         }
         result.running = running;
         result
@@ -290,5 +311,29 @@ mod tests {
         let shown = &r.names[&(1000, AppId::parse("desktop:firefox").unwrap())];
         assert_eq!((shown.name.as_str(), shown.icon.as_deref()), ("Firefox", Some("firefox")));
         assert_eq!(shown.categories, vec!["Network", "WebBrowser"]);
+    }
+
+    /// A background D-Bus service (search provider) counts only with a window.
+    #[test]
+    fn a_background_service_counts_only_with_a_window() {
+        use crate::app_catalog::fixture;
+        use crate::app_scan::fake_proc::{FakeProc, P};
+        let fp = FakeProc::new();
+        let cg = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-chromium-2.scope";
+        fp.add(P { pid: 900, ppid: 1, start: 100, comm: "systemd", argv: &["systemd", "--user"], ..Default::default() })
+            .add(P { pid: 13, ppid: 900, start: 9_000, comm: "chromium", exe: Some("/usr/bin/chromium"), argv: &["chromium", "--gapplication-service"], cgroup: cg, ..Default::default() });
+        let home = fp.path().join("home");
+        fixture::standard(&home.join(".local/share/applications"), &home.join(".config/autostart"));
+        let users = [TrackedUser { uid: 1000, home, language: "en".into(), counting: true, groups: vec![], approval: None }];
+        for (window, counted) in [(false, false), (true, true)] {
+            let mut tracker = AppTracker::new();
+            tracker.scanner = ProcScanner::with_root(fp.path());
+            tracker.shows_window = if window { |_| true } else { |_| false };
+            let t0 = Instant::now();
+            tracker.tick(t0, &users);
+            let r = tracker.tick(t0 + SCAN_INTERVAL, &users);
+            assert_eq!(!r.add.is_empty(), counted, "window={window}");
+            assert_eq!(r.procs.len(), 1); // still seen, so it can be closed once it shows a window
+        }
     }
 }

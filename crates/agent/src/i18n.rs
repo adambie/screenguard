@@ -288,6 +288,32 @@ pub fn notif_app_needs_approval_body(lang: &str, app: &str) -> String {
     }
 }
 
+/// A relaunch while the parents haven't decided yet: "Still waiting for your parents to allow Firefox."
+pub fn notif_app_waiting_body(lang: &str, app: &str) -> String {
+    match lang {
+        "es" => format!("Tus padres aún no han decidido si permiten {app}."),
+        "fr" => format!("Tes parents n'ont pas encore décidé pour {app}."),
+        "de" => format!("Deine Eltern haben noch nicht über {app} entschieden."),
+        "pt" => format!("Os teus pais ainda não decidiram sobre {app}."),
+        "pl" => format!("Rodzice jeszcze nie zdecydowali o {app}."),
+        "hu" => format!("A szüleid még nem döntöttek erről: {app}."),
+        _ => format!("Still waiting for your parents to allow {app}."),
+    }
+}
+
+/// A parent decided to keep the app blocked: "Your parents didn't allow Firefox."
+pub fn notif_app_denied_body(lang: &str, app: &str) -> String {
+    match lang {
+        "es" => format!("Tus padres no han permitido {app}."),
+        "fr" => format!("Tes parents n'ont pas autorisé {app}."),
+        "de" => format!("Deine Eltern haben {app} nicht erlaubt."),
+        "pt" => format!("Os teus pais não permitiram {app}."),
+        "pl" => format!("Rodzice nie zgodzili się na {app}."),
+        "hu" => format!("A szüleid nem engedélyezték ezt: {app}."),
+        _ => format!("Your parents didn't allow {app}."),
+    }
+}
+
 /// Title when a parent said no / the app isn't allowed: "Not allowed"
 pub fn notif_app_denied_title(lang: &str) -> &'static str {
     match lang {

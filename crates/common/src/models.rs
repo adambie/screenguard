@@ -70,6 +70,11 @@ pub struct AppApprovalConfig {
     pub approved: Vec<String>,
     #[serde(default)]
     pub denied: Vec<String>,
+    /// Apps the child asked for that the parents haven't decided on yet (also
+    /// in `approved`, kept closed by the Blocked group). `None` from servers
+    /// that don't tell; older agents ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Vec<String>>,
 }
 
 /// An app group as the agent needs it: who's in it and today's limits.
@@ -181,6 +186,22 @@ mod parent_lock_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Old agents (no `pending` field) read the new server's config, and new
+    /// agents read an old server's (no `pending`: `None`).
+    #[test]
+    fn approval_config_pending_is_compatible_both_ways() {
+        #[derive(serde::Deserialize)]
+        struct OldAgent {
+            approved: Vec<String>,
+        }
+        use super::AppApprovalConfig;
+        let new = AppApprovalConfig { approved: vec!["a".into()], denied: vec![], pending: Some(vec!["a".into()]) };
+        let json = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<OldAgent>(&json).unwrap().approved, vec!["a"]);
+        let from_old: AppApprovalConfig = serde_json::from_str(r#"{"approved":["a"],"denied":[]}"#).unwrap();
+        assert_eq!(from_old.pending, None);
+    }
+
     use super::UserConfig;
     use serde::Deserialize;
 

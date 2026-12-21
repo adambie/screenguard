@@ -10,6 +10,7 @@ mod dbus;
 mod discovery;
 mod dns_proxy;
 mod enforcement;
+mod exec_watch;
 mod heartbeat;
 mod i18n;
 mod nftables;
@@ -134,13 +135,17 @@ async fn main() -> Result<()> {
         std::process::exit(crate::dbus::lock_cinnamon_as_current_user().await);
     }
 
-    // Handle --notify <summary> <body>: send a desktop notification as the current user and exit.
-    // The agent spawns itself under the target uid, so at this point we are already that user.
+    // Handle --notify <summary> <body> [previous-id]: send a desktop notification as the
+    // current user (closing the previous one first), print its id (the last line of
+    // stdout) and exit. The agent spawns
+    // itself under the target uid, so at this point we are already that user.
     if args.get(1).map(String::as_str) == Some("--notify") {
         let summary = args.get(2).map(String::as_str).unwrap_or("");
         let body = args.get(3).map(String::as_str).unwrap_or("");
-        if let Err(e) = crate::dbus::notify_as_current_user(summary, body).await {
-            tracing::warn!("Notification failed: {e}");
+        let replaces = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+        match crate::dbus::notify_as_current_user(summary, body, replaces).await {
+            Ok(id) => println!("{id}"),
+            Err(e) => tracing::warn!("Notification failed: {e}"),
         }
         return Ok(());
     }

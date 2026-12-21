@@ -47,6 +47,10 @@ struct Stat {
 struct Cached {
     start_ticks: u64,
     comm: String,
+    /// When this process was first read: a new app's launcher moves it into its
+    /// own cgroup (`app-…scope`) only after it started, and a quick pass right
+    /// after the start may have read the cgroup before that.
+    first_seen: std::time::Instant,
     /// `None` for processes of other users: they're remembered only so their
     /// `status` isn't re-read on every tick.
     info: Option<ProcInfo>,
@@ -54,6 +58,29 @@ struct Cached {
 
 /// Enumerates processes, doing the full reads only for processes not seen
 /// before (keyed by pid + start time + comm, so PID reuse and `exec` are noticed).
+/// Clock ticks since boot now (the unit of a process's start time in `stat`).
+pub fn uptime_ticks() -> u64 {
+    let secs: f64 = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|u| u.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0.0);
+    (secs * clock_ticks_per_sec() as f64) as u64
+}
+
+/// How long a process started at `start_ticks` has been running.
+pub fn age(start_ticks: u64, now_ticks: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(now_ticks.saturating_sub(start_ticks) * 1000 / clock_ticks_per_sec())
+}
+
+fn clock_ticks_per_sec() -> u64 {
+    // SAFETY: sysconf has no preconditions.
+    let t = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if t > 0 { t as u64 } else { 100 }
+}
+
+/// How long after first seeing a process its cgroup is still re-read.
+const YOUNG: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct ProcScanner {
     root: PathBuf,
     cache: HashMap<u32, Cached>,
@@ -84,6 +111,9 @@ impl ProcScanner {
                     // reparenting (double fork, launcher exited) changes ppid
                     if let Some(info) = c.info.as_mut() {
                         info.ppid = stat.ppid;
+                        if c.first_seen.elapsed() < YOUNG {
+                            info.cgroup = self.read_cgroup(pid);
+                        }
                     }
                     c
                 }
@@ -107,6 +137,13 @@ impl ProcScanner {
         self.root.join(pid.to_string()).join(file)
     }
 
+    fn read_cgroup(&self, pid: u32) -> String {
+        fs::read_to_string(self.path(pid, "cgroup"))
+            .ok()
+            .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string)))
+            .unwrap_or_default()
+    }
+
     fn read_stat(&self, pid: u32) -> Option<Stat> {
         parse_stat(&fs::read_to_string(self.path(pid, "stat")).ok()?)
     }
@@ -114,7 +151,7 @@ impl ProcScanner {
     fn read_full(&self, pid: u32, stat: &Stat, uids: &HashSet<u32>) -> Option<Cached> {
         let status = fs::read_to_string(self.path(pid, "status")).ok()?;
         let uid = parse_real_uid(&status)?;
-        let mut cached = Cached { start_ticks: stat.start_ticks, comm: stat.comm.clone(), info: None };
+        let mut cached = Cached { start_ticks: stat.start_ticks, comm: stat.comm.clone(), first_seen: std::time::Instant::now(), info: None };
         if !uids.contains(&uid) {
             return Some(cached);
         }
@@ -126,10 +163,7 @@ impl ProcScanner {
             let s = p.to_string_lossy().into_owned();
             s.strip_suffix(" (deleted)").map(str::to_string).unwrap_or(s)
         });
-        let cgroup = fs::read_to_string(self.path(pid, "cgroup"))
-            .ok()
-            .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::").map(str::to_string)))
-            .unwrap_or_default();
+        let cgroup = self.read_cgroup(pid);
         let (gio_desktop_file, gio_pid) = fs::read(self.path(pid, "environ"))
             .map(|b| parse_gio_env(&b))
             .unwrap_or((None, None));
@@ -302,6 +336,27 @@ mod tests {
         assert!(p.cgroup.ends_with("app-firefox@abc.service"));
         assert_eq!(p.gio_desktop_file.as_deref(), Some("/usr/share/applications/firefox.desktop"));
         assert_eq!(p.gio_pid, Some(499));
+    }
+
+    /// A quick pass right after a start may see the launcher's cgroup; the app's
+    /// own scope, set a moment later, must still be picked up.
+    #[test]
+    fn cgroup_of_a_new_process_is_re_read() {
+        let fp = FakeProc::new();
+        let launcher = "/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@wayland.service";
+        let scope = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-org.gnome.Calculator-77.scope";
+        fp.add(P { pid: 77, comm: "gnome-calculato", argv: &["/usr/bin/gnome-calculator"], cgroup: launcher, ..Default::default() });
+        let mut sc = ProcScanner::with_root(fp.path());
+        assert_eq!(sc.scan(&uids(&[1000]))[&77].cgroup, launcher);
+        fp.add(P { pid: 77, comm: "gnome-calculato", argv: &["/usr/bin/gnome-calculator"], cgroup: scope, ..Default::default() });
+        assert_eq!(sc.scan(&uids(&[1000]))[&77].cgroup, scope);
+    }
+
+    #[test]
+    fn this_process_is_young() {
+        let start = parse_stat(&fs::read_to_string(format!("/proc/{}/stat", std::process::id())).unwrap()).unwrap().start_ticks;
+        let age = age(start, uptime_ticks());
+        assert!(age < std::time::Duration::from_secs(600), "{age:?}");
     }
 
     #[test]
