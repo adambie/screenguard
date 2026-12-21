@@ -20,6 +20,10 @@ type TenantKey<K> = (TenantId, K);
 pub struct AgentHandle {
     pub agent_id: Uuid,
     pub outbound_tx: mpsc::Sender<WssMessage>,
+    /// Identifies the WebSocket connection: an agent that reconnects before the
+    /// server noticed its old connection died has two for a while, and the old
+    /// one closing must not remove the new one.
+    pub conn_id: Uuid,
 }
 
 /// Per-pending-agent channel: REST /accept sends pairing_accepted down this.
@@ -69,8 +73,17 @@ impl AppState {
         self.online.write().await.insert((tenant_id.to_string(), machine_id), handle);
     }
 
-    pub async fn remove_online(&self, tenant_id: &str, machine_id: &str) {
-        self.online.write().await.remove(&(tenant_id.to_string(), machine_id.to_string()));
+    /// Removes the agent's entry if it is still this connection's; returns false
+    /// when a newer connection of the same agent has taken its place.
+    pub async fn remove_online(&self, tenant_id: &str, machine_id: &str, conn_id: Uuid) -> bool {
+        let mut online = self.online.write().await;
+        let key = (tenant_id.to_string(), machine_id.to_string());
+        if online.get(&key).is_some_and(|h| h.conn_id == conn_id) {
+            online.remove(&key);
+            true
+        } else {
+            false
+        }
     }
 
     /// Send a message to all online agents belonging to tenant whose agent_id is in the provided set.
@@ -90,5 +103,34 @@ impl AppState {
     pub async fn is_online(&self, tenant_id: &str, agent_id: Uuid) -> bool {
         let online = self.online.read().await;
         online.iter().any(|((tid, _), h)| tid == tenant_id && h.agent_id == agent_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handle(agent_id: Uuid) -> (AgentHandle, Uuid) {
+        let (tx, _rx) = mpsc::channel(1);
+        let conn_id = Uuid::new_v4();
+        (AgentHandle { agent_id, outbound_tx: tx, conn_id }, conn_id)
+    }
+
+    /// The agent reconnected before the server noticed its old connection was
+    /// dead: the old connection closing later must keep the new one online.
+    #[tokio::test]
+    async fn old_connection_closing_keeps_the_new_one() {
+        let state = AppState::new(crate::db::open_in_memory().await, "secret".into(), 1);
+        let agent = Uuid::new_v4();
+        let (old, old_conn) = handle(agent);
+        let (new, new_conn) = handle(agent);
+        state.add_online(DEFAULT_TENANT, "m1".into(), old).await;
+        state.add_online(DEFAULT_TENANT, "m1".into(), new).await;
+
+        assert!(!state.remove_online(DEFAULT_TENANT, "m1", old_conn).await);
+        assert!(state.is_online(DEFAULT_TENANT, agent).await);
+
+        assert!(state.remove_online(DEFAULT_TENANT, "m1", new_conn).await);
+        assert!(!state.is_online(DEFAULT_TENANT, agent).await);
     }
 }

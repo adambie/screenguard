@@ -105,14 +105,20 @@ async fn handle_ws_inner(socket: WebSocket, state: Arc<AppState>, bearer: Option
     };
 
     // ── Phase 2: normal message loop ─────────────────────────────────────────
+    let conn_id = Uuid::new_v4();
     state.add_online(DEFAULT_TENANT, machine_id.clone(), AgentHandle {
         agent_id: agent_db_id,
         outbound_tx: out_tx,
+        conn_id,
     }).await;
 
     let result = message_loop(&mut stream, &state, agent_db_id, &machine_id).await;
 
-    state.remove_online(DEFAULT_TENANT, &machine_id).await;
+    if !state.remove_online(DEFAULT_TENANT, &machine_id, conn_id).await {
+        // the agent already reconnected: it is still online, nothing to clean up
+        tracing::info!("Agent {machine_id}: an old connection closed, a newer one is live");
+        return result;
+    }
 
     // If the agent was pending_delete, it disconnected after receiving unpair — clean up now.
     if let Ok(Some(agent)) = db::get_agent_by_id(&state.db, agent_db_id).await {
