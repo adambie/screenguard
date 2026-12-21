@@ -266,6 +266,8 @@
   "groups.heading": "Grupos",
   "groups.builtin_games": "Juegos",
   "groups.builtin_browsers": "Navegadores web",
+  "groups.builtin_tools": "Herramientas",
+  "groups.builtin_system": "Sistema",
   "groups.except": "Excepto:",
   "groups.rule_steam": "todos los juegos de Steam",
   "groups.rule_minecraft": "Minecraft",
@@ -334,7 +336,7 @@
 
   "blocked.toggle": "Bloquear apps nuevas",
   "blocked.hint_off": "Las apps nuevas van a Apps no gestionadas y se pueden usar. Activa «Bloquear apps nuevas» para que toda app que el niño abra por primera vez vaya a Bloqueadas.",
-  "blocked.hint_on": "Toda app que el niño abre por primera vez va a Bloqueadas, con un aviso en el panel. Arrástrala fuera para permitirla.",
+  "blocked.hint_on": "Toda app que el niño abre por primera vez va a Bloqueadas, con un aviso en el panel. Arrástrala fuera para permitirla. Las apps de Herramientas y Sistema se abren sin preguntar.",
   "blocked.confirm_empty": "Todavía no se ha usado ninguna app en este perfil, así que toda app que se abra quedará bloqueada hasta que la permitas. ¿Activar de todos modos?",
   "blocked.empty": "Arrastra apps aquí para bloquearlas",
   "blocked.new_here": "Las apps nuevas llegan aquí.",

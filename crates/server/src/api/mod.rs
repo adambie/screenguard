@@ -364,7 +364,7 @@ mod tests {
         let (s, _) = c(Method::PUT, format!("/profiles/{oid}/app-group-limits/{games}"), Some(json!({"limits": []}))).await;
         assert_eq!(s, StatusCode::NOT_FOUND);
         let (_, oboard) = c(Method::GET, format!("/profiles/{oid}/apps"), None).await;
-        assert_eq!(oboard["groups"].as_array().unwrap().len(), 3); // its own predefined groups
+        assert_eq!(oboard["groups"].as_array().unwrap().len(), 5); // its own predefined groups
         assert!(oboard["apps"].as_array().unwrap().is_empty()); // and none of the first child's apps
 
         // the Blocked group is always blocked

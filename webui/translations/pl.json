@@ -266,6 +266,8 @@
   "groups.heading": "Grupy",
   "groups.builtin_games": "Gry",
   "groups.builtin_browsers": "Przeglądarki",
+  "groups.builtin_tools": "Narzędzia",
+  "groups.builtin_system": "System",
   "groups.except": "Oprócz:",
   "groups.rule_steam": "wszystkie gry Steam",
   "groups.rule_minecraft": "Minecraft",
@@ -334,7 +336,7 @@
 
   "blocked.toggle": "Blokuj nowe aplikacje",
   "blocked.hint_off": "Nowe aplikacje trafiają do niezarządzanych i można ich używać. Włącz „Blokuj nowe aplikacje”, aby każda aplikacja uruchomiona przez dziecko po raz pierwszy trafiała do Zablokowanych.",
-  "blocked.hint_on": "Każda aplikacja uruchomiona przez dziecko po raz pierwszy trafia do Zablokowanych, a na pulpicie pojawia się powiadomienie. Przeciągnij ją stamtąd, aby ją dopuścić.",
+  "blocked.hint_on": "Każda aplikacja uruchomiona przez dziecko po raz pierwszy trafia do Zablokowanych, a na pulpicie pojawia się powiadomienie. Przeciągnij ją stamtąd, aby ją dopuścić. Aplikacje z grup Narzędzia i System uruchamiają się bez pytania.",
   "blocked.confirm_empty": "Na tym profilu nie użyto jeszcze żadnej aplikacji, więc każda otwarta aplikacja będzie zablokowana, dopóki jej nie dopuścisz. Włączyć mimo to?",
   "blocked.empty": "Przeciągnij tu aplikacje, aby je zablokować",
   "blocked.new_here": "Nowe aplikacje trafiają tutaj.",

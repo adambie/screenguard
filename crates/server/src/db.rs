@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub type DbPool = sqlx::AnyPool;
 
-const CURRENT_VERSION: i32 = 18;
+const CURRENT_VERSION: i32 = 19;
 
 // ── open / schema ─────────────────────────────────────────────────────────────
 
@@ -303,6 +303,7 @@ async fn run_migrations(pool: &DbPool, is_sqlite: bool) -> Result<()> {
     if v < 16 { apply_v16(pool).await?; v = 16; set_schema_version(pool, v).await?; }
     if v < 17 { apply_v17(pool).await?; v = 17; set_schema_version(pool, v).await?; }
     if v < 18 { apply_v18(pool).await?; v = 18; set_schema_version(pool, v).await?; }
+    if v < 19 { apply_v19(pool).await?; v = 19; set_schema_version(pool, v).await?; }
 
     Ok(())
 }
@@ -609,6 +610,14 @@ pub(crate) async fn apply_v17(pool: &DbPool) -> Result<()> {
 pub(crate) async fn apply_v18(pool: &DbPool) -> Result<()> {
     sqlx::query(PARENT_LOCK_DDL).execute(pool).await?;
     tracing::info!("DB migration v18 applied (parent locks)");
+    Ok(())
+}
+
+/// v19: Tools and System groups for every profile; their apps open without
+/// asking, even with "block new apps" on.
+pub(crate) async fn apply_v19(pool: &DbPool) -> Result<()> {
+    crate::app_groups::seed_tools_and_system(pool).await?;
+    tracing::info!("DB migration v19 applied (Tools and System app groups)");
     Ok(())
 }
 

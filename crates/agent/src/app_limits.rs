@@ -98,6 +98,7 @@ mod tests {
             rules: vec![GroupRule { kind: RuleKind::Category, value: "Game".into(), exclude: false }],
             daily_limits: limits.iter().map(|&(day_of_week, allowed_minutes)| DailyLimit { day_of_week, allowed_minutes }).collect(),
             adjustment_today: 0,
+            no_approval: false,
         }
     }
 

@@ -81,14 +81,34 @@ pub async fn request(pool: &DbPool, profile_id: Uuid, app_id: &str) -> Result<bo
     if exists > 0 {
         return Ok(false);
     }
+    let now = Utc::now().timestamp();
+    // an app of Tools or System opens without asking: newer agents don't ask
+    // for it, older ones do — allow it at once, no notice for the parents
+    if opens_without_asking(pool, profile_id, app_id).await? {
+        sqlx::query("INSERT INTO app_approvals (profile_id, app_id, status, requested_at, decided_at) VALUES ($1, $2, 'approved', $3, $3)")
+            .bind(profile_id.to_string())
+            .bind(app_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        return Ok(true);
+    }
     sqlx::query("INSERT INTO app_approvals (profile_id, app_id, status, requested_at) VALUES ($1, $2, 'pending', $3)")
         .bind(profile_id.to_string())
         .bind(app_id)
-        .bind(Utc::now().timestamp())
+        .bind(now)
         .execute(pool)
         .await?;
     set_blocked(pool, profile_id, app_id, true).await?;
     Ok(true)
+}
+
+/// Whether the app's group (from its catalog categories) opens without asking.
+async fn opens_without_asking(pool: &DbPool, profile_id: Uuid, app_id: &str) -> Result<bool> {
+    let groups = crate::app_groups::list_groups(pool, profile_id).await?;
+    let categories = crate::app_usage::app_categories(pool, app_id).await?;
+    let group = crate::app_groups::group_of(&groups, app_id, &categories);
+    Ok(groups.iter().any(|g| Some(g.id.as_str()) == group && crate::app_groups::no_approval(g.builtin.as_deref())))
 }
 
 /// Puts an app into the profile's Blocked group or takes it out.
@@ -273,6 +293,54 @@ mod tests {
         assert!(config(&pool, profile).await.unwrap().is_none());
         set_mode(&pool, profile, true).await.unwrap();
         assert!(config(&pool, profile).await.unwrap().unwrap().approved.contains(&"flatpak:org.example.App".to_string()));
+    }
+
+    #[tokio::test]
+    async fn tools_and_system_apps_open_without_asking() {
+        let pool = db::open_in_memory().await;
+        let (_, _, _, profile) = crate::app_usage::tests::seeded(&pool).await;
+        set_mode(&pool, profile, true).await.unwrap();
+        for (app, cats) in [
+            ("desktop:org.gnome.Calculator", "GNOME;GTK;Utility;Calculator"),
+            ("desktop:org.gnome.Settings", "GNOME;GTK;Settings"),
+            ("desktop:org.gnome.Software", "GNOME;GTK;System;PackageManager;Settings"),
+            ("desktop:supertux", "Game;ArcadeGame"),
+        ] {
+            sqlx::query("INSERT INTO app_catalog (app_id, display_name, categories, first_seen, last_seen) VALUES ($1, $1, $2, 0, 0)")
+                .bind(app)
+                .bind(cats)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let groups = crate::app_groups::list_groups(&pool, profile).await.unwrap();
+        let blocked = crate::app_groups::blocked_group(&pool, profile).await.unwrap().unwrap();
+        let group_of = |app: &str, cats: &[&str]| {
+            let cats: Vec<String> = cats.iter().map(|c| c.to_string()).collect();
+            crate::app_groups::group_of(&groups, app, &cats).and_then(|id| groups.iter().find(|g| g.id == id)).and_then(|g| g.builtin.clone())
+        };
+        assert_eq!(group_of("desktop:org.gnome.Calculator", &["Utility", "Calculator"]).as_deref(), Some("tools"));
+        assert_eq!(group_of("desktop:org.gnome.Settings", &["Settings"]).as_deref(), Some("system"));
+        assert_eq!(group_of("desktop:org.gnome.Software", &["System", "PackageManager", "Settings"]), None);
+        assert_eq!(group_of("desktop:org.gnome.Terminal", &["System", "TerminalEmulator", "Monitor"]), None);
+
+        // asked for by an older agent: allowed at once, no notice, not in Blocked
+        assert!(request(&pool, profile, "desktop:org.gnome.Calculator").await.unwrap());
+        assert!(request(&pool, profile, "desktop:org.gnome.Settings").await.unwrap());
+        let cfg = config(&pool, profile).await.unwrap().unwrap();
+        assert!(cfg.approved.contains(&"desktop:org.gnome.Calculator".to_string()));
+        assert_eq!(cfg.pending, Some(vec![]));
+        assert!(pending_all(&pool).await.unwrap().is_empty());
+        let groups = crate::app_groups::list_groups(&pool, profile).await.unwrap();
+        let cats = crate::app_usage::app_categories(&pool, "desktop:org.gnome.Calculator").await.unwrap();
+        assert_ne!(crate::app_groups::group_of(&groups, "desktop:org.gnome.Calculator", &cats), Some(blocked.as_str()));
+
+        // a software store or a game still asks
+        assert!(request(&pool, profile, "desktop:org.gnome.Software").await.unwrap());
+        assert!(request(&pool, profile, "desktop:supertux").await.unwrap());
+        let mut p = config(&pool, profile).await.unwrap().unwrap().pending.unwrap();
+        p.sort();
+        assert_eq!(p, vec!["desktop:org.gnome.Software", "desktop:supertux"]);
     }
 
     #[tokio::test]

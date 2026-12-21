@@ -133,16 +133,19 @@ pub fn select(
         // autostarted tray apps were there before the mode was on; their usage
         // is never counted, so they would never be "already used" — leave them
         // to group limits only
-        if let Some(a) = approval.get(&p.uid).filter(|a| !p.autostart && !a.approved.contains(&id)) {
+        let cats = shown.map(|s| s.categories.as_slice()).unwrap_or(&[]);
+        let gs = groups.get(&p.uid);
+        let order: Vec<(&str, &[common::apps::GroupRule])> = gs.into_iter().flatten().map(|g| (g.id.as_str(), g.rules.as_slice())).collect();
+        let group = common::apps::assign_group(&order, &id, cats);
+        // Tools and System open without asking
+        let no_approval = gs.into_iter().flatten().any(|g| Some(g.id.as_str()) == group && g.no_approval);
+        if let Some(a) = approval.get(&p.uid).filter(|a| !p.autostart && !no_approval && !a.approved.contains(&id)) {
             let reason = if a.denied.contains(&id) { Reason::Denied } else { Reason::NeedsApproval };
             out.push(Target { pid: p.pid, start_ticks: p.start_ticks, top: true, uid: p.uid, app_id: p.app_id.clone(), key: id, group_name: String::new(), app_name, reason });
             continue;
         }
-        let (Some(st), Some(gs)) = (status.get(&p.uid), groups.get(&p.uid)) else { continue };
-        let cats = shown.map(|s| s.categories.as_slice()).unwrap_or(&[]);
+        let Some(st) = status.get(&p.uid) else { continue };
         // (b) its group (one per app) has a limit and no time left
-        let order: Vec<(&str, &[common::apps::GroupRule])> = gs.iter().map(|g| (g.id.as_str(), g.rules.as_slice())).collect();
-        let group = common::apps::assign_group(&order, &p.app_id.to_string(), cats);
         let hit = st.iter().filter(|s| s.exhausted()).find(|s| Some(s.group_id.as_str()) == group);
         if let Some(s) = hit {
             out.push(Target {
@@ -480,6 +483,7 @@ mod tests {
             rules: vec![GroupRule { kind: RuleKind::Category, value: "Game".into(), exclude: false }, GroupRule { kind: RuleKind::Prefix, value: "steam:".into(), exclude: false }],
             daily_limits: vec![DailyLimit { day_of_week: 0, allowed_minutes: limit }],
             adjustment_today: 0,
+            no_approval: false,
         };
         let st = GroupStatus { group_id: "games".into(), name: "Games".into(), limit_minutes: limit, used_seconds: 0, remaining_seconds: remaining };
         let names: HashMap<(u32, AppId), Shown> = [
@@ -530,6 +534,43 @@ mod tests {
     }
 
     #[test]
+    fn tools_and_system_apps_open_without_asking() {
+        let managed: HashSet<u32> = [1001].into();
+        let (st, mut gs, mut names) = setup(300, 60);
+        let cat = |v: &str, exclude| GroupRule { kind: RuleKind::Category, value: v.into(), exclude };
+        let tools = |no_approval| AppGroupConfig {
+            id: "tools".into(),
+            name: "Tools".into(),
+            builtin: Some("tools".into()),
+            rules: vec![cat("Calculator", false), cat("TerminalEmulator", true)],
+            daily_limits: vec![],
+            adjustment_today: 0,
+            no_approval,
+        };
+        let blocked = AppGroupConfig {
+            id: "blocked".into(),
+            name: "Blocked".into(),
+            builtin: Some("blocked".into()),
+            rules: vec![GroupRule { kind: RuleKind::AppId, value: "desktop:calc2".into(), exclude: false }],
+            daily_limits: vec![DailyLimit { day_of_week: 0, allowed_minutes: 0 }],
+            adjustment_today: 0,
+            no_approval: false,
+        };
+        gs.get_mut(&1001).unwrap().extend([tools(true), blocked]);
+        for (app, c) in [("desktop:calc", "Calculator"), ("desktop:calc2", "Calculator"), ("desktop:term", "TerminalEmulator")] {
+            names.insert((1001, AppId::parse(app).unwrap()), Shown { name: app.into(), icon: None, categories: vec![c.into(), "Calculator".into()] });
+        }
+        let procs = [proc_(10, 1001, "desktop:calc", "calc"), proc_(11, 1001, "desktop:calc2", "calc2"), proc_(12, 1001, "desktop:term", "term")];
+        let approval: HashMap<u32, AppApprovalConfig> = [(1001, AppApprovalConfig::default())].into();
+        let r = |gs: &HashMap<u32, Vec<AppGroupConfig>>| targets(&procs, &st, gs, &approval, &names, &managed).iter().map(|t| (t.pid, t.reason)).collect::<Vec<_>>();
+        // calc opens; one the parent put into Blocked and a terminal still ask
+        assert_eq!(r(&gs), vec![(11, Reason::NeedsApproval), (12, Reason::NeedsApproval)]);
+        // from a server that doesn't flag the group: asks, as before
+        gs.get_mut(&1001).unwrap()[1] = tools(false);
+        assert_eq!(r(&gs).len(), 3);
+    }
+
+    #[test]
     fn only_the_top_process_of_an_app_gets_sigterm() {
         let managed: HashSet<u32> = [1001].into();
         let (st, gs, names) = setup(0, 0); // blocked: close at once
@@ -562,6 +603,7 @@ mod tests {
             rules: vec![GroupRule { kind: RuleKind::AppId, value: "desktop:calc".into(), exclude: false }],
             daily_limits: (0..7).map(|d| DailyLimit { day_of_week: d, allowed_minutes: 0 }).collect(),
             adjustment_today: 0,
+            no_approval: false,
         };
         let st = GroupStatus { group_id: "blocked".into(), name: "Blocked".into(), limit_minutes: 0, used_seconds: 0, remaining_seconds: 0 };
         let awaiting: HashMap<(u32, String), Vec<String>> = [((1001, "desktop:calc".to_string()), vec![])].into();

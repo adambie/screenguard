@@ -1,6 +1,6 @@
 //! App groups (#27 Phase 2): each profile (child) has its own groups of apps,
-//! defined by rules, with daily limits. Predefined: "Games", "Web browsers" and
-//! "Blocked" (created with every profile).
+//! defined by rules, with daily limits. Predefined: "Games", "Web browsers",
+//! "Tools", "System" and "Blocked" (created with every profile).
 
 use anyhow::{Result, bail};
 use chrono::Utc;
@@ -17,8 +17,38 @@ type Builtin = (&'static str, &'static str, &'static [(RuleKind, &'static str)])
 const BUILTIN: &[Builtin] = &[
     ("games", "Games", &[(RuleKind::Category, "Game"), (RuleKind::Prefix, "steam:"), (RuleKind::Prefix, "minecraft:")]),
     ("browsers", "Web browsers", &[(RuleKind::Category, "WebBrowser")]),
+    (TOOLS, "Tools", &[
+        (RuleKind::Category, "Calculator"),
+        (RuleKind::Category, "Clock"),
+        (RuleKind::Category, "TextEditor"),
+        (RuleKind::Category, "Viewer"),
+        (RuleKind::Category, "Archiving"),
+        (RuleKind::Category, "Accessibility"),
+    ]),
+    (SYSTEM, "System", &[
+        (RuleKind::Category, "Settings"),
+        (RuleKind::Category, "FileManager"),
+        (RuleKind::Category, "Monitor"),
+        (RuleKind::Category, "Filesystem"),
+    ]),
     (BLOCKED, "Blocked", &[]),
 ];
+
+/// Predefined groups whose apps open without asking (see `no_approval`).
+pub const TOOLS: &str = "tools";
+pub const SYSTEM: &str = "system";
+
+/// Kept out of Tools and System, so they never open without asking: a
+/// terminal runs anything, a software store installs apps, an emulator or
+/// a game launcher runs games; games and browsers have their own groups even
+/// if the parent deleted those.
+const NOT_WITHOUT_ASKING: &[&str] = &["TerminalEmulator", "PackageManager", "Emulator", "Game", "WebBrowser"];
+
+/// Whether a group's apps open without asking the parents, even with "block
+/// new apps" on: the predefined Tools and System groups.
+pub fn no_approval(builtin: Option<&str>) -> bool {
+    matches!(builtin, Some(TOOLS | SYSTEM))
+}
 
 /// The predefined group whose apps are never allowed (0 minutes every day, no
 /// extra time): apps the parent dropped there, and new apps while "block new
@@ -78,16 +108,30 @@ fn kind_from(s: &str) -> Option<RuleKind> {
 /// profile is created (and by migration v16) — a group the parent deleted later
 /// stays gone.
 pub async fn seed_builtin(pool: &DbPool, profile_id: Uuid) -> Result<()> {
-    seed(pool, profile_id, None).await
+    seed(pool, profile_id, None).await.map(drop)
 }
 
 /// Creates the profile's Blocked group if it has none (migration v17).
 pub async fn seed_blocked(pool: &DbPool, profile_id: Uuid) -> Result<()> {
-    seed(pool, profile_id, Some(BLOCKED)).await
+    seed(pool, profile_id, Some(&[BLOCKED])).await.map(drop)
 }
 
-async fn seed(pool: &DbPool, profile_id: Uuid, only: Option<&str>) -> Result<()> {
-    for (key, name, rules) in BUILTIN.iter().filter(|(k, _, _)| only.is_none_or(|o| o == *k)) {
+/// Migration v19: every profile gets the Tools and System groups, and a new
+/// config version, so its agents fetch them on their next connect (they
+/// only get a config newer than the one they have).
+pub async fn seed_tools_and_system(pool: &DbPool) -> Result<()> {
+    for profile in crate::db::list_profiles(pool).await? {
+        if seed(pool, profile.id, Some(&[TOOLS, SYSTEM])).await? {
+            crate::db::bump_config_version(pool, profile.id).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Creates the missing ones of these predefined groups; true if it created any.
+async fn seed(pool: &DbPool, profile_id: Uuid, only: Option<&[&str]>) -> Result<bool> {
+    let mut created = false;
+    for (key, name, rules) in BUILTIN.iter().filter(|(k, _, _)| only.is_none_or(|o| o.contains(k))) {
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_groups WHERE builtin = $1 AND profile_id = $2")
             .bind(*key)
             .bind(profile_id.to_string())
@@ -97,15 +141,21 @@ async fn seed(pool: &DbPool, profile_id: Uuid, only: Option<&str>) -> Result<()>
             continue;
         }
         let id = create_group_with(pool, profile_id, name, Some(key)).await?;
+        created = true;
         for (kind, value) in *rules {
             add_rule(pool, &id, &GroupRule { kind: *kind, value: value.to_string(), exclude: false }).await?;
+        }
+        if no_approval(Some(key)) {
+            for value in NOT_WITHOUT_ASKING {
+                add_rule(pool, &id, &GroupRule { kind: RuleKind::Category, value: value.to_string(), exclude: true }).await?;
+            }
         }
         if *key == BLOCKED {
             let zero: Vec<(u8, i32)> = (0..7).map(|d| (d, 0)).collect();
             replace_limits(pool, &profile_id.to_string(), &id, &zero).await?;
         }
     }
-    Ok(())
+    Ok(created)
 }
 
 /// The id of the profile's Blocked group, if it has one.
@@ -461,18 +511,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v19_adds_tools_and_system_to_existing_profiles() {
+        let pool = db::open_in_memory().await;
+        let a = kid(&pool, "A").await;
+        // as before v19: only Games, Web browsers and Blocked
+        sqlx::query("DELETE FROM app_groups WHERE builtin IN ('tools', 'system')").execute(&pool).await.unwrap();
+        assert_eq!(list_groups(&pool, a).await.unwrap().len(), 3);
+        let before = db::get_config_version(&pool, a).await.unwrap();
+        db::apply_v19(&pool).await.unwrap();
+        // agents only fetch a newer config: the version moves on
+        let after = db::get_config_version(&pool, a).await.unwrap();
+        assert!(after > before);
+        let names = |g: Vec<Group>| g.into_iter().map(|g| g.name).collect::<Vec<_>>();
+        assert_eq!(names(list_groups(&pool, a).await.unwrap()), vec!["Games", "Web browsers", "Tools", "System", "Blocked"]);
+        db::apply_v19(&pool).await.unwrap(); // nothing twice
+        assert_eq!(list_groups(&pool, a).await.unwrap().len(), 5);
+        assert_eq!(db::get_config_version(&pool, a).await.unwrap(), after);
+        // the exclusions came along
+        let tools = list_groups(&pool, a).await.unwrap().remove(2);
+        assert!(!common::apps::group_matches(&tools.rules(), "desktop:x", &["Viewer".into(), "Game".into()]));
+        assert!(common::apps::group_matches(&tools.rules(), "desktop:x", &["Viewer".into()]));
+    }
+
+    #[tokio::test]
     async fn every_profile_gets_its_own_predefined_groups() {
         let pool = db::open_in_memory().await;
         assert!(list_groups(&pool, Uuid::new_v4()).await.unwrap().is_empty());
         let (a, b) = (kid(&pool, "A").await, kid(&pool, "B").await);
         let ga = list_groups(&pool, a).await.unwrap();
         assert_eq!(ga.iter().map(|g| (g.name.as_str(), g.builtin.as_deref())).collect::<Vec<_>>(),
-            vec![("Games", Some("games")), ("Web browsers", Some("browsers")), ("Blocked", Some("blocked"))]);
+            vec![("Games", Some("games")), ("Web browsers", Some("browsers")), ("Tools", Some("tools")), ("System", Some("system")), ("Blocked", Some("blocked"))]);
         assert!(common::apps::group_matches(&ga[0].rules(), "steam:570", &[]));
+        // Tools and System: no limit, open without asking
+        let lim = limits(&pool, &a.to_string()).await.unwrap();
+        assert!(!lim.contains_key(&ga[2].id) && !lim.contains_key(&ga[3].id));
+        assert_eq!(ga.iter().map(|g| no_approval(g.builtin.as_deref())).collect::<Vec<_>>(), vec![false, false, true, true, false]);
         // Blocked: no automatic rules, 0 minutes every day
-        assert!(ga[2].rules.is_empty());
-        assert_eq!(blocked_group(&pool, a).await.unwrap().as_deref(), Some(ga[2].id.as_str()));
-        assert_eq!(limits(&pool, &a.to_string()).await.unwrap()[&ga[2].id], (0..7).map(|d| (d, 0)).collect::<Vec<_>>());
+        assert!(ga[4].rules.is_empty());
+        assert_eq!(blocked_group(&pool, a).await.unwrap().as_deref(), Some(ga[4].id.as_str()));
+        assert_eq!(limits(&pool, &a.to_string()).await.unwrap()[&ga[4].id], (0..7).map(|d| (d, 0)).collect::<Vec<_>>());
         assert!(common::apps::group_matches(&ga[0].rules(), "desktop:supertux", &["Game".into()]));
         assert!(common::apps::group_matches(&ga[1].rules(), "desktop:firefox", &["WebBrowser".into()]));
         let gb = list_groups(&pool, b).await.unwrap();
@@ -480,11 +557,11 @@ mod tests {
 
         // seeding again adds nothing; a deleted predefined group stays deleted
         seed_builtin(&pool, a).await.unwrap();
-        assert_eq!(list_groups(&pool, a).await.unwrap().len(), 3);
+        assert_eq!(list_groups(&pool, a).await.unwrap().len(), 5);
         assert!(delete_group(&pool, a, &ga[0].id).await.unwrap());
         seed_blocked(&pool, a).await.unwrap(); // only ever re-creates Blocked
-        assert_eq!(list_groups(&pool, a).await.unwrap().len(), 2);
-        assert_eq!(list_groups(&pool, b).await.unwrap().len(), 3); // B untouched
+        assert_eq!(list_groups(&pool, a).await.unwrap().len(), 4);
+        assert_eq!(list_groups(&pool, b).await.unwrap().len(), 5); // B untouched
 
         // another profile's group can't be touched
         assert!(!delete_group(&pool, a, &gb[0].id).await.unwrap());
@@ -570,7 +647,10 @@ mod tests {
         replace_limits(&pool, &p.to_string(), &games, &[(5, 120)]).await.unwrap();
         let push = crate::remaining::build_config_push(&pool, agent, 7).await.unwrap();
         let groups = &push.users[0].app_groups;
-        assert_eq!(groups.len(), 3);
+        assert_eq!(groups.len(), 5);
+        // Tools and System are flagged to open without asking, nothing else
+        let flagged: Vec<&str> = groups.iter().filter(|g| g.no_approval).filter_map(|g| g.builtin.as_deref()).collect();
+        assert_eq!(flagged, vec!["tools", "system"]);
         let g = groups.iter().find(|g| g.id == games).unwrap();
         assert_eq!((g.builtin.as_deref(), g.daily_limits[0].allowed_minutes), (Some("games"), 120));
         let other_ids: Vec<String> = list_groups(&pool, other).await.unwrap().into_iter().map(|g| g.id).collect();

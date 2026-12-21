@@ -266,6 +266,8 @@
   "groups.heading": "Gruppen",
   "groups.builtin_games": "Spiele",
   "groups.builtin_browsers": "Webbrowser",
+  "groups.builtin_tools": "Werkzeuge",
+  "groups.builtin_system": "System",
   "groups.except": "Außer:",
   "groups.rule_steam": "alle Steam-Spiele",
   "groups.rule_minecraft": "Minecraft",
@@ -334,7 +336,7 @@
 
   "blocked.toggle": "Neue Apps sperren",
   "blocked.hint_off": "Neue Apps landen bei den nicht verwalteten Apps und dürfen genutzt werden. Schalte „Neue Apps sperren“ ein, damit jede App, die das Kind zum ersten Mal startet, unter Gesperrt landet.",
-  "blocked.hint_on": "Jede App, die das Kind zum ersten Mal startet, landet unter Gesperrt, mit einem Hinweis auf dem Dashboard. Zieh sie heraus, um sie zu erlauben.",
+  "blocked.hint_on": "Jede App, die das Kind zum ersten Mal startet, landet unter Gesperrt, mit einem Hinweis auf dem Dashboard. Zieh sie heraus, um sie zu erlauben. Apps in Werkzeuge und System starten ohne Nachfrage.",
   "blocked.confirm_empty": "In diesem Profil wurde noch keine App genutzt, also wird jede geöffnete App gesperrt, bis du sie erlaubst. Trotzdem einschalten?",
   "blocked.empty": "Apps hierher ziehen, um sie zu sperren",
   "blocked.new_here": "Neue Apps landen hier.",

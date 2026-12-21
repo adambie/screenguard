@@ -169,6 +169,24 @@ pub fn group_name(builtin: Option<&str>, name: &str, lang: &str) -> String {
             "hu" => "Webböngészők",
             _ => "Web browsers",
         },
+        (Some("tools"), "Tools") => match lang {
+            "es" => "Herramientas",
+            "fr" => "Outils",
+            "de" => "Werkzeuge",
+            "pt" => "Ferramentas",
+            "pl" => "Narzędzia",
+            "hu" => "Eszközök",
+            _ => "Tools",
+        },
+        (Some("system"), "System") => match lang {
+            "es" => "Sistema",
+            "fr" => "Système",
+            "de" => "System",
+            "pt" => "Sistema",
+            "pl" => "System",
+            "hu" => "Rendszer",
+            _ => "System",
+        },
         _ => return name.to_string(),
     };
     localized.to_string()

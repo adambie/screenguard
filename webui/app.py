@@ -599,7 +599,7 @@ _GENERIC_CATEGORIES = {"GTK", "GNOME", "Qt", "KDE", "XFCE", "X-GNOME-Utilities",
 
 def group_name(g):
     """Translated name for a predefined group the parent hasn't renamed."""
-    defaults = {"games": "Games", "browsers": "Web browsers", "blocked": "Blocked"}
+    defaults = {"games": "Games", "browsers": "Web browsers", "tools": "Tools", "system": "System", "blocked": "Blocked"}
     if g.get("builtin") in defaults and g.get("name") == defaults[g["builtin"]]:
         return t(f"groups.builtin_{g['builtin']}")
     return g.get("name", "")

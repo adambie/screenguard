@@ -276,6 +276,8 @@
   "groups.heading": "Csoportok",
   "groups.builtin_games": "Játékok",
   "groups.builtin_browsers": "Webböngészők",
+  "groups.builtin_tools": "Eszközök",
+  "groups.builtin_system": "Rendszer",
   "groups.except": "Kivéve:",
   "groups.rule_steam": "minden Steam-játék",
   "groups.rule_minecraft": "Minecraft",
@@ -346,7 +348,7 @@
 
   "blocked.toggle": "Új alkalmazások tiltása",
   "blocked.hint_off": "Az új alkalmazások a Nem felügyelt alkalmazások közé kerülnek, és használhatók. Kapcsold be az „Új alkalmazások tiltása” lehetőséget, hogy minden alkalmazás, amelyet a gyerek először indít el, a Tiltott közé kerüljön.",
-  "blocked.hint_on": "Minden alkalmazás, amelyet a gyerek először indít el, a Tiltott közé kerül, és értesítés jelenik meg az áttekintésben. Húzd ki onnan az engedélyezéshez.",
+  "blocked.hint_on": "Minden alkalmazás, amelyet a gyerek először indít el, a Tiltott közé kerül, és értesítés jelenik meg az áttekintésben. Húzd ki onnan az engedélyezéshez. Az Eszközök és a Rendszer csoport alkalmazásai kérés nélkül elindulnak.",
   "blocked.confirm_empty": "Ezen a profilon még egyetlen alkalmazást sem használtak, így minden alkalmazás, amelyet a gyerek megnyit, tiltva lesz, amíg nem engedélyezed. Mégis bekapcsolod?",
   "blocked.empty": "Húzd ide a tiltandó alkalmazásokat",
   "blocked.new_here": "Az új alkalmazások ide kerülnek.",

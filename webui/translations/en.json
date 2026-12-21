@@ -276,6 +276,8 @@
   "groups.heading": "Groups",
   "groups.builtin_games": "Games",
   "groups.builtin_browsers": "Web browsers",
+  "groups.builtin_tools": "Tools",
+  "groups.builtin_system": "System",
   "groups.except": "Except:",
   "groups.rule_steam": "all Steam games",
   "groups.rule_minecraft": "Minecraft",
@@ -345,7 +347,7 @@
 
   "blocked.toggle": "Block new apps",
   "blocked.hint_off": "New apps go to Unmanaged apps and can be used. Turn on “Block new apps” to put every app the child starts for the first time into Blocked.",
-  "blocked.hint_on": "Every app the child starts for the first time goes into Blocked, with a notice on the dashboard. Drag it out to allow it.",
+  "blocked.hint_on": "Every app the child starts for the first time goes into Blocked, with a notice on the dashboard. Drag it out to allow it. Apps in Tools and System open without asking.",
   "blocked.confirm_empty": "No app has been used on this profile yet, so every app the child opens will be blocked until you allow it. Turn on anyway?",
   "blocked.empty": "Drag apps here to block them",
   "blocked.new_here": "New apps land here.",

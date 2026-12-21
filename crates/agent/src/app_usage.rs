@@ -288,6 +288,7 @@ mod tests {
             rules: vec![GroupRule { kind, value: value.into(), exclude: false }],
             daily_limits: vec![],
             adjustment_today: 0,
+            no_approval: false,
         };
         let groups = vec![
             group("browsers", RuleKind::Category, "WebBrowser"),

@@ -218,6 +218,7 @@ pub async fn build_config_push(pool: &DbPool, agent_id: Uuid, config_version: i6
                     .map(|&(day_of_week, mins)| ModelDailyLimit { day_of_week, allowed_minutes: mins as u32 })
                     .collect(),
                 adjustment_today: group_adjustments.get(&g.id).copied().unwrap_or(0),
+                no_approval: crate::app_groups::no_approval(g.builtin.as_deref()),
             })
             .collect();
 

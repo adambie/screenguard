@@ -1232,6 +1232,7 @@ mod tests {
             rules: vec![GroupRule { kind: RuleKind::Category, value: "Game".into(), exclude: false }],
             daily_limits: vec![DailyLimit { day_of_week: 0, allowed_minutes: 60 }],
             adjustment_today: 0,
+            no_approval: false,
         }];
         db.apply_config_push(&[cfg]).unwrap();
         let g = db.get_cached_app_groups(1000).unwrap();

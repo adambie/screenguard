@@ -92,6 +92,11 @@ pub struct AppGroupConfig {
     /// Extra (or fewer, if negative) minutes for today, granted by a parent.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub adjustment_today: i32,
+    /// Its apps open without asking the parents, even with "block new apps" on
+    /// (the predefined System and Tools groups). Older agents ignore it; the
+    /// server then allows such an app as soon as it is asked for.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_approval: bool,
 }
 
 fn is_zero(v: &i32) -> bool {
@@ -200,6 +205,26 @@ mod tests {
         assert_eq!(serde_json::from_str::<OldAgent>(&json).unwrap().approved, vec!["a"]);
         let from_old: AppApprovalConfig = serde_json::from_str(r#"{"approved":["a"],"denied":[]}"#).unwrap();
         assert_eq!(from_old.pending, None);
+    }
+
+    #[test]
+    fn group_no_approval_is_compatible_both_ways() {
+        use super::AppGroupConfig;
+        let old_server = r#"{"id":"g","name":"Games","rules":[]}"#;
+        assert!(!serde_json::from_str::<AppGroupConfig>(old_server).unwrap().no_approval);
+        let mut g: AppGroupConfig = serde_json::from_str(old_server).unwrap();
+        assert!(!serde_json::to_string(&g).unwrap().contains("no_approval")); // omitted when false
+        g.no_approval = true;
+        let json = serde_json::to_string(&g).unwrap();
+        assert!(serde_json::from_str::<AppGroupConfig>(&json).unwrap().no_approval);
+        // an older agent's struct (no such field, no deny_unknown_fields) still parses it
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct OldAgent {
+            id: String,
+            rules: Vec<crate::apps::GroupRule>,
+        }
+        assert_eq!(serde_json::from_str::<OldAgent>(&json).unwrap().id, "g");
     }
 
     use super::UserConfig;
