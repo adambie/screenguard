@@ -125,6 +125,16 @@
     }
     .sg-nav .nav-link:hover { color: var(--t1) !important; background: var(--c2); }
     .sg-nav .navbar-nav { gap: 2px; }
+    /* Below md the links fold behind the burger. The bar must grow with the
+       opened menu: with the fixed 56px height the menu hung below the bar
+       with no background, drawn over the page (#55). */
+    @media (max-width: 767.98px) {
+      .sg-nav { height: auto; min-height: 56px; }
+      /* 8 + 40px burger row + 7 + 1px border = the same 56px bar when closed,
+         and the logo + burger row keeps its place when the menu opens */
+      .sg-nav .container-xl { height: auto; padding-top: 8px; padding-bottom: 7px; }
+      .sg-nav .navbar-collapse { padding: 4px 0; }
+    }
 
     /* ── cards ─────────────────────────────────────────────────────── */
     .card {
