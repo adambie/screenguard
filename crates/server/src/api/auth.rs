@@ -18,6 +18,9 @@ pub struct SetupBody {
     pub username: String,
     pub password: String,
     pub timezone: Option<String>,
+    /// The administrator's choice at setup (#60); absent from older clients ⇒ off.
+    #[serde(default)]
+    pub auto_update_agents: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -71,8 +74,11 @@ pub async fn setup(
 
     if let Some(tz) = &body.timezone {
         if tz.parse::<chrono_tz::Tz>().is_ok() {
-            let _ = db::set_admin_timezone(&state.db, tz).await;
+            let _ = db::set_timezone(&state.db, tz).await;
         }
+    }
+    if let Some(on) = body.auto_update_agents {
+        db::set_auto_update_agents(&state.db, on).await.map_err(internal)?;
     }
 
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "message": "Admin account created" }))))
@@ -141,10 +147,13 @@ pub async fn get_me(
     let admin = db::get_admin_user_by_id(&state.db, id)
         .await.map_err(internal)?
         .ok_or_else(not_found)?;
+    // The timezone belongs to the installation (settings); it stays in this
+    // response because released mobile apps read it from here.
+    let timezone = db::get_timezone(&state.db).await.map_err(internal)?;
     Ok(Json(serde_json::json!({
         "id": admin.id,
         "username": admin.username,
-        "timezone": admin.timezone,
+        "timezone": timezone,
         "must_change_password": admin.must_change_password,
     })))
 }
@@ -158,13 +167,14 @@ pub async fn patch_me(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PatchMeBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    // The timezone is installation-wide, not per admin.
+    // The timezone is installation-wide, not per admin. New clients use PATCH
+    // /settings; this stays for released mobile apps.
     if let Some(tz) = &body.timezone {
         if tz.parse::<chrono_tz::Tz>().is_err() {
             return Err((StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({ "error": "Invalid timezone" }))));
         }
-        db::set_admin_timezone(&state.db, tz).await.map_err(internal)?;
+        db::set_timezone(&state.db, tz).await.map_err(internal)?;
     }
     Ok(Json(serde_json::json!({ "message": "Profile updated" })))
 }

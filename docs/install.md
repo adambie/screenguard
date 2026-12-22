@@ -27,7 +27,9 @@ Running the installer again on a machine that already has ScreenGuard changes no
 curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash -s -- --update
 ```
 
-Agents can also be updated from the web UI (Agents → Update); see [what the agent does](how-it-works.md#what-a-server-can-ask-the-agent-to-do).
+If the updated agent doesn't stay up after the restart (it crashes on start), the update puts the previous agent back and says so; the previous binary is kept as `/usr/local/bin/screenguard-agent.prev`. The server is not rolled back: its database may already be upgraded. Before upgrading its database, the server copies an SQLite database to `server.db.before-v<version>-<time>` next to it; back up a Postgres database yourself (`pg_dump`). To go back to an older server, stop it, put that copy back as `server.db` and install the older binary.
+
+Agents can also be updated from the web UI (Agents → Update); see [what the agent does](how-it-works.md#what-a-server-can-ask-the-agent-to-do). With **Update agents automatically** (asked at first setup, changeable in Settings), every agent older than the latest release is updated as soon as it is online; the update restarts it, and the tray of a logged-in child comes back on its own. On a computer that runs both the server and an agent, updating the agent updates the server too.
 
 **Reset** — the agent forgets its pairing and pairs again, for example with a server that got a new address. It asks for the server (showing the current address), and the server has to accept the machine again with a new pairing code. Rules and usage the agent already has stay:
 

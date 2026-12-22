@@ -86,7 +86,7 @@ pub async fn lock_profile(
     db::get_profile(&state.db, id).await.map_err(internal)?.ok_or_else(not_found)?;
     let until = match body.mode.as_str() {
         "today" => {
-            let tz = db::get_admin_timezone(&state.db).await.unwrap_or_else(|_| "UTC".to_string());
+            let tz = db::get_timezone(&state.db).await.unwrap_or_else(|_| "UTC".to_string());
             Some(remaining::next_midnight_ts(&tz))
         }
         "until_unlocked" => None,
@@ -474,7 +474,7 @@ pub async fn bump_and_propagate(state: &AppState, profile_id: Uuid) -> anyhow::R
         if !managed.is_empty() {
             let agent = db::get_agent_by_id(&state.db, au.agent_id).await?;
             let tz = agent.as_ref().map(|a| a.timezone.as_str()).unwrap_or("UTC").to_string();
-            let admin_tz = db::get_admin_timezone(&state.db).await.unwrap_or_else(|_| "UTC".to_string());
+            let admin_tz = db::get_timezone(&state.db).await.unwrap_or_else(|_| "UTC".to_string());
             let entries = remaining::calculate_remaining_for_agent(&state.db, au.agent_id, &tz, &admin_tz, &managed).await?;
             let msg = WssMessage::new(MSG_REMAINING_UPDATE, &RemainingUpdate { users: entries })?;
             state.send_to_agent_id(DEFAULT_TENANT, au.agent_id, msg).await;

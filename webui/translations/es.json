@@ -398,5 +398,13 @@
   "profile.btn_restore_time": "Restaurar el tiempo de hoy",
   "flash.parent_locked_today": "Bloqueado hasta medianoche.",
   "flash.parent_locked": "Bloqueado hasta que lo desbloquees.",
-  "flash.parent_unlocked": "Desbloqueado."
+  "flash.parent_unlocked": "Desbloqueado.",
+
+  "login.updates_label": "Actualizaciones de los agentes",
+  "login.updates_auto": "Actualizar los agentes automáticamente",
+  "login.updates_manual": "Solo cuando pulse Actualizar agente",
+  "login.updates_hint": "Puede cambiarlo más tarde en Configuración.",
+  "settings.card_updates": "Actualizaciones de los agentes",
+  "settings.auto_update": "Actualizar los agentes automáticamente",
+  "settings.auto_update_hint": "Cuando salga una versión nueva, cada agente se actualizará en cuanto esté en línea y se reiniciará. En un equipo que también ejecuta el servidor, el servidor también se actualizará."
 }

@@ -398,5 +398,13 @@
   "profile.btn_restore_time": "Rétablir le temps d'aujourd'hui",
   "flash.parent_locked_today": "Verrouillé jusqu'à minuit.",
   "flash.parent_locked": "Verrouillé jusqu'à déverrouillage.",
-  "flash.parent_unlocked": "Déverrouillé."
+  "flash.parent_unlocked": "Déverrouillé.",
+
+  "login.updates_label": "Mises à jour des agents",
+  "login.updates_auto": "Mettre à jour les agents automatiquement",
+  "login.updates_manual": "Seulement quand je clique sur Mettre à jour l'agent",
+  "login.updates_hint": "Vous pourrez le modifier plus tard dans les Paramètres.",
+  "settings.card_updates": "Mises à jour des agents",
+  "settings.auto_update": "Mettre à jour les agents automatiquement",
+  "settings.auto_update_hint": "Quand une nouvelle version sort, chaque agent se met à jour dès qu'il est en ligne, puis redémarre. Sur un ordinateur qui fait aussi tourner le serveur, le serveur est mis à jour lui aussi."
 }

@@ -76,6 +76,10 @@ trait Login1Session {
     #[zbus(property, name = "Type")]
     fn session_type(&self) -> zbus::Result<String>;
 
+    /// "user", or "greeter" for the login screen's own session.
+    #[zbus(property)]
+    fn class(&self) -> zbus::Result<String>;
+
     #[zbus(property)]
     fn desktop(&self) -> zbus::Result<String>;
 
@@ -709,7 +713,25 @@ pub async fn notify_as_current_user(summary: &str, body: &str, previous: u32) ->
         .await?)
 }
 
-fn lookup_gid_for_uid(uid: u32) -> Option<u32> {
+/// Graphical sessions of real users (not the login screen's): (uid, user name, session id).
+pub async fn graphical_user_sessions() -> Result<Vec<(u32, String, String)>> {
+    let conn = Connection::system().await?;
+    let manager = Login1ManagerProxy::new(&conn).await?;
+    let mut found = Vec::new();
+    for (session_id, uid, user, _seat, path) in manager.list_sessions().await? {
+        let Ok(session) = Login1SessionProxy::builder(&conn).path(path)?.build().await else {
+            continue;
+        };
+        let kind = session.session_type().await.unwrap_or_default();
+        let class = session.class().await.unwrap_or_default();
+        if matches!(kind.as_str(), "x11" | "wayland") && class == "user" {
+            found.push((uid, user, session_id));
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn lookup_gid_for_uid(uid: u32) -> Option<u32> {
     let content = std::fs::read_to_string("/etc/passwd").ok()?;
     for line in content.lines() {
         let mut fields = line.split(':');

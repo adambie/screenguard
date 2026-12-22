@@ -94,6 +94,20 @@ wait_for_pairing_code() {
     done
 }
 
+# After a restart: true if screenguard-agent is running and still the same
+# process ~20 s later. A new binary that crashes on start fails this (systemd
+# keeps restarting it), and the update then puts the previous one back.
+agent_stays_up() {
+    local pid_first pid_later
+    sleep "${AGENT_SETTLE_SECS:-5}"
+    systemctl is-active --quiet screenguard-agent || return 1
+    pid_first=$(systemctl show -p MainPID --value screenguard-agent)
+    sleep "${AGENT_WATCH_SECS:-15}"
+    systemctl is-active --quiet screenguard-agent || return 1
+    pid_later=$(systemctl show -p MainPID --value screenguard-agent)
+    [[ -n $pid_first && $pid_first != 0 && $pid_first == "$pid_later" ]]
+}
+
 print_pairing_code() {
     if [[ $PAIRING_CODE == "(already paired)" ]]; then
         echo -e "  Pairing: this machine is already paired with the server."
@@ -210,7 +224,7 @@ if [[ $MODE == uninstall ]]; then
     done
 
     header "Removing files"
-    for bin in screenguard-server screenguard-agent screenguard-tray; do
+    for bin in screenguard-server screenguard-agent screenguard-agent.prev screenguard-tray; do
         if [[ -f "${INSTALL_DIR}/${bin}" ]]; then
             rm -f "${INSTALL_DIR}/${bin}"
             info "Removed ${INSTALL_DIR}/${bin}"
@@ -342,12 +356,20 @@ if [[ $MODE == update ]]; then
         info "Updated screenguard-server"
     fi
     if [[ $AGENT_INSTALLED -eq 1 ]]; then
+        # Keep the version that ran until now: it goes back if the new one doesn't
+        # stay up (see "Restarting services"). That works because the agent's
+        # database only ever gains tables and columns, so an older agent still
+        # reads what a newer one left; keep agent.db changes additive.
+        cp -p "${INSTALL_DIR}/screenguard-agent" "${INSTALL_DIR}/screenguard-agent.prev"
         cp "${TMP}/screenguard-agent" "${INSTALL_DIR}/screenguard-agent"
         cp "${TMP}/screenguard-agent.service" "${SYSTEMD_DIR}/screenguard-agent.service"
         info "Updated screenguard-agent"
         # screenguard-tray runs as a desktop autostart (not a systemd unit), so stop
         # any running instance before replacing the binary to avoid ETXTBSY.
-        pkill -x screenguard-tray 2>/dev/null || true
+        # By path: the process name is cut to 15 characters ("screenguard-tra"),
+        # so `pkill -x screenguard-tray` never matched and the old tray kept
+        # running. The agent starts the new one when it comes back (#60).
+        pkill -f "^${INSTALL_DIR}/screenguard-tray( |\$)" 2>/dev/null || true
         # Use `install` (which creates a new inode via rename) instead of cp so the
         # copy is atomic and safe even if a stale instance is still shutting down.
         install -m 755 "${TMP}/screenguard-tray" "${INSTALL_DIR}/screenguard-tray"
@@ -380,16 +402,36 @@ if [[ $MODE == update ]]; then
         systemctl restart screenguard-server
         info "screenguard-server restarted"
     fi
+    ROLLED_BACK=0
     if [[ $AGENT_INSTALLED -eq 1 ]]; then
         systemctl restart screenguard-agent
         info "screenguard-agent restarted"
+        if ! agent_stays_up; then
+            warn "The new screenguard-agent does not stay up. Its last log lines:"
+            journalctl -u screenguard-agent -n 15 --no-pager 2>/dev/null || true
+            warn "Putting the previous version back"
+            install -m 755 "${INSTALL_DIR}/screenguard-agent.prev" "${INSTALL_DIR}/screenguard-agent"
+            systemctl restart screenguard-agent
+            ROLLED_BACK=1
+            if agent_stays_up; then
+                warn "The previous screenguard-agent is running again"
+            else
+                warn "The previous screenguard-agent does not stay up either. Check: journalctl -u screenguard-agent"
+            fi
+        fi
     fi
     if [[ $WEBUI_INSTALLED -eq 1 ]]; then
         systemctl restart screenguard-webui
         info "screenguard-webui restarted"
     fi
 
-    header "Done — ScreenGuard updated to latest release."
+    if [[ $ROLLED_BACK -eq 1 ]]; then
+        header "Done, but the agent update was rolled back: the agent runs the version it had before."
+    else
+        header "Done — ScreenGuard updated to latest release."
+    fi
+    # 0 also after a rollback: the machine is in a working state, and a remote
+    # update must not leave a failed unit behind.
     exit 0
 fi
 

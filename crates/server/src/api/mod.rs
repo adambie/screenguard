@@ -15,6 +15,7 @@ pub mod auth;
 pub mod agents;
 pub mod apps;
 pub mod profiles;
+pub mod settings;
 pub mod usage;
 pub mod users;
 
@@ -29,6 +30,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Auth (me)
         .route("/auth/me", get(auth::get_me).patch(auth::patch_me))
         .route("/auth/password", post(auth::change_password))
+        // Installation settings (#60)
+        .route("/settings", get(settings::get_settings).patch(settings::patch_settings))
         // User management (any admin)
         .route("/users", get(users::list_users).post(users::create_user))
         .route("/users/{id}", delete(users::delete_user))
@@ -205,6 +208,72 @@ mod tests {
         let (s, body) = accept("ABCDEF").await;
         assert_eq!((s, body["code"].as_str()), (StatusCode::CONFLICT, Some("not_waiting")));
         assert_eq!(crate::db::get_agent_by_id(&state.db, id).await.unwrap().unwrap().auth_token_hash, agent.auth_token_hash);
+    }
+
+    #[tokio::test]
+    async fn settings_are_read_and_changed_by_any_admin() {
+        let (app, state) = app_with_state().await;
+        let (s, _) = call(&app, Method::GET, "/settings", None, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        let tok = admin_token(&app).await;
+        let (s, body) = call(&app, Method::GET, "/settings", Some(&tok), None).await;
+        assert_eq!((s, body), (StatusCode::OK, json!({ "timezone": "UTC", "auto_update_agents": false })));
+
+        // a partial change leaves the rest
+        let (s, body) = call(&app, Method::PATCH, "/settings", Some(&tok), Some(json!({ "auto_update_agents": true }))).await;
+        assert_eq!((s, body), (StatusCode::OK, json!({ "timezone": "UTC", "auto_update_agents": true })));
+        let (_, body) = call(&app, Method::PATCH, "/settings", Some(&tok), Some(json!({ "timezone": "Europe/Warsaw" }))).await;
+        assert_eq!(body, json!({ "timezone": "Europe/Warsaw", "auto_update_agents": true }));
+        assert_eq!(crate::db::get_timezone(&state.db).await.unwrap(), "Europe/Warsaw");
+
+        let (s, _) = call(&app, Method::PATCH, "/settings", Some(&tok), Some(json!({ "timezone": "Mars/Base" }))).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(crate::db::get_timezone(&state.db).await.unwrap(), "Europe/Warsaw");
+    }
+
+    /// Released mobile apps read and change the timezone through /auth/me: that
+    /// keeps working, and it is the same value as /settings.
+    #[tokio::test]
+    async fn auth_me_timezone_still_works_for_released_apps() {
+        let (app, state) = app_with_state().await;
+        let tok = admin_token(&app).await;
+        let (s, _) = call(&app, Method::PATCH, "/auth/me", Some(&tok), Some(json!({ "timezone": "America/New_York" }))).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, me) = call(&app, Method::GET, "/auth/me", Some(&tok), None).await;
+        assert_eq!(me["timezone"], "America/New_York");
+        let (_, settings) = call(&app, Method::GET, "/settings", Some(&tok), None).await;
+        assert_eq!(settings["timezone"], "America/New_York");
+        // what the remaining-time calculation reads
+        assert_eq!(crate::db::get_timezone(&state.db).await.unwrap(), "America/New_York");
+
+        let (_, _) = call(&app, Method::PATCH, "/settings", Some(&tok), Some(json!({ "timezone": "Asia/Tokyo" }))).await;
+        let (_, me) = call(&app, Method::GET, "/auth/me", Some(&tok), None).await;
+        assert_eq!(me["timezone"], "Asia/Tokyo");
+        // a second parent sees the same
+        call(&app, Method::POST, "/users", Some(&tok), Some(json!({ "username": "dad", "password": "pw2" }))).await;
+        let dad = login(&app, "dad", "pw2").await.1["token"].as_str().unwrap().to_string();
+        let (_, me) = call(&app, Method::GET, "/auth/me", Some(&dad), None).await;
+        assert_eq!(me["timezone"], "Asia/Tokyo");
+    }
+
+    #[tokio::test]
+    async fn setup_stores_timezone_and_auto_update_choice() {
+        let (app, state) = app_with_state().await;
+        let (s, _) = call(&app, Method::POST, "/auth/setup", None, Some(json!({
+            "username": "mom", "password": "pw", "timezone": "Europe/Warsaw", "auto_update_agents": true
+        }))).await;
+        assert_eq!(s, StatusCode::CREATED);
+        assert_eq!(crate::db::get_timezone(&state.db).await.unwrap(), "Europe/Warsaw");
+        assert!(crate::db::get_auto_update_agents(&state.db).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn setup_from_an_older_client_leaves_auto_update_off() {
+        let (app, state) = app_with_state().await;
+        admin_token(&app).await; // username + password only
+        assert!(!crate::db::get_auto_update_agents(&state.db).await.unwrap());
+        assert_eq!(crate::db::get_timezone(&state.db).await.unwrap(), "UTC");
     }
 
     #[tokio::test]

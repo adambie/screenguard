@@ -245,7 +245,12 @@ def login():
         password = request.form["password"]
 
         if action == "setup":
-            r = api("POST", "/auth/setup", json={"username": username, "password": password})
+            body = {"username": username, "password": password,
+                    "auto_update_agents": request.form.get("auto_update") == "on"}
+            # the browser's timezone, filled in by the setup page
+            if request.form.get("timezone"):
+                body["timezone"] = request.form["timezone"]
+            r = api("POST", "/auth/setup", json=body)
             if r and r.status_code == 201:
                 flash(t("flash.admin_created"), "success")
                 return redirect(url_for("login"))
@@ -1048,17 +1053,22 @@ def lock_now(profile_id):
 @require_login
 def settings():
     if request.method == "POST":
+        change = {}
+        if request.form.get("form") == "auto_update":
+            change["auto_update_agents"] = request.form.get("auto_update") == "on"
         timezone = request.form.get("timezone", "").strip()
         if timezone:
-            r = api("PATCH", "/auth/me", json={"timezone": timezone})
+            change["timezone"] = timezone
+        if change:
+            r = api("PATCH", "/settings", json=change)
             if r and r.ok:
                 flash(t("flash.settings_saved"), "success")
             else:
                 flash(t("flash.settings_error"), "danger")
         return redirect(url_for("settings"))
-    r = api("GET", "/auth/me")
-    me = r.json() if r and r.ok else {}
-    return render_template("settings.html", me=me, timezones=COMMON_TIMEZONES)
+    r = api("GET", "/settings")
+    current = r.json() if r and r.ok else {}
+    return render_template("settings.html", settings=current, timezones=COMMON_TIMEZONES)
 
 
 @app.route("/settings/password", methods=["GET", "POST"])

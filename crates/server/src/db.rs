@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub type DbPool = sqlx::AnyPool;
 
-const CURRENT_VERSION: i32 = 19;
+const CURRENT_VERSION: i32 = 20;
 
 // ── open / schema ─────────────────────────────────────────────────────────────
 
@@ -23,6 +23,12 @@ pub async fn open(cfg: &crate::config::ServerConfig) -> Result<DbPool> {
         }
         (format!("sqlite:{}?mode=rwc", cfg.db_path), true)
     };
+
+    // An existing SQLite file (not one this start creates) gets a backup before
+    // its schema is migrated, see `backup_before_migration`.
+    let existing_sqlite_file = (is_sqlite && cfg.database_url.is_none())
+        .then(|| std::path::PathBuf::from(&cfg.db_path))
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0));
 
     let pool = sqlx::AnyPool::connect(&url)
         .await
@@ -41,10 +47,83 @@ pub async fn open(cfg: &crate::config::ServerConfig) -> Result<DbPool> {
         }
     }
 
+    if let Some(path) = &existing_sqlite_file {
+        backup_before_migration(&pool, path).await?;
+    }
+
     create_tables(&pool).await?;
     run_migrations(&pool, is_sqlite).await?;
 
     Ok(pool)
+}
+
+/// Copies an SQLite database that is about to be migrated to
+/// `<db>.before-v<new version>-<timestamp>`, so a failed upgrade can be undone by
+/// putting the copy back together with the old binary. `VACUUM INTO` gives a
+/// consistent copy of a WAL database, which a file copy does not. Without a
+/// backup the server refuses to migrate: it does not change data it can't restore.
+/// Postgres is not covered: back it up with pg_dump before upgrading.
+async fn backup_before_migration(pool: &DbPool, db_path: &std::path::Path) -> Result<()> {
+    let version: Option<i32> = sqlx::query_scalar("SELECT version FROM _schema_version LIMIT 1")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    if version.is_some_and(|v| v >= CURRENT_VERSION) {
+        return Ok(());
+    }
+    // A database with no admin yet holds nothing worth keeping (and is stamped
+    // with the current version as soon as the migrations run).
+    let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_users")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    if admins == 0 {
+        return Ok(());
+    }
+    // One copy per upgrade is enough: a server whose migration keeps failing is
+    // restarted again and again, and must not fill the disk with copies.
+    let prefix = format!(
+        "{}.before-v{CURRENT_VERSION}-",
+        db_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+    );
+    let dir = db_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        if let Some(existing) = entries
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        {
+            tracing::info!(
+                "A backup from before this upgrade exists already ({}), not making another",
+                existing.path().display()
+            );
+            return Ok(());
+        }
+    }
+    let backup = std::path::PathBuf::from(format!(
+        "{}.before-v{CURRENT_VERSION}-{}",
+        db_path.display(),
+        chrono::Local::now().format("%Y%m%d-%H%M%S"),
+    ));
+    let target = backup.to_string_lossy().replace('\'', "''");
+    sqlx::query(&format!("VACUUM INTO '{target}'"))
+        .execute(pool)
+        .await
+        .with_context(|| format!(
+            "Could not back up the database to {} before upgrading its schema; \
+             nothing was changed. Free some disk space and start the server again.",
+            backup.display()
+        ))?;
+    // It holds the admin password and agent token hashes, like the database (#44).
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("Could not make {} private", backup.display()))?;
+    tracing::info!(
+        "Backed up the database to {} before upgrading its schema (v{} → v{CURRENT_VERSION})",
+        backup.display(),
+        version.map_or("?".to_string(), |v| v.to_string()),
+    );
+    Ok(())
 }
 
 async fn create_tables(pool: &DbPool) -> Result<()> {
@@ -53,7 +132,6 @@ async fn create_tables(pool: &DbPool) -> Result<()> {
             id              TEXT NOT NULL PRIMARY KEY,
             username        TEXT NOT NULL UNIQUE,
             password_hash   TEXT NOT NULL,
-            timezone        TEXT NOT NULL DEFAULT 'UTC',
             must_change_password INTEGER NOT NULL DEFAULT 0,
             created_at      INTEGER NOT NULL
         )",
@@ -160,11 +238,35 @@ async fn create_tables(pool: &DbPool) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_adjustments_profile  ON time_adjustments(profile_id, target_date)",
         "CREATE INDEX IF NOT EXISTS idx_blocked_domains_profile ON blocked_domains(profile_id)",
     ];
-    for stmt in stmts.iter().chain(APP_USAGE_DDL.iter()).chain(std::iter::once(&PARENT_LOCK_DDL)) {
+    for stmt in stmts.iter()
+        .chain(APP_USAGE_DDL.iter())
+        .chain(std::iter::once(&PARENT_LOCK_DDL))
+        .chain(std::iter::once(&SETTINGS_DDL))
+        .chain(std::iter::once(&UPDATE_ATTEMPTS_DDL))
+    {
         sqlx::query(stmt).execute(pool).await?;
     }
     Ok(())
 }
+
+/// Settings of the whole installation (on the cloud: of one family), one row per
+/// setting. Created by `create_tables` on fresh installs and by migration v20 on
+/// upgrades. Keys: see `SETTING_*`.
+const SETTINGS_DDL: &str = "CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT NOT NULL PRIMARY KEY,
+    value TEXT NOT NULL
+)";
+
+/// The last time auto-update (#60) asked each agent to update: which release, and
+/// the version the agent ran then. Kept in the database so a server restart (on a
+/// machine running server and agent, the agent's update restarts the server too)
+/// doesn't forget it. Created by `create_tables` and by migration v20.
+const UPDATE_ATTEMPTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_update_attempts (
+    agent_id      TEXT NOT NULL PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+    release       TEXT NOT NULL,
+    agent_version TEXT NOT NULL,
+    attempted_at  INTEGER NOT NULL
+)";
 
 /// A parent's lock on a profile (#28), independent of time: at most one per
 /// profile. `lock_until` NULL = until a parent unlocks. Created by `create_tables`
@@ -304,6 +406,7 @@ async fn run_migrations(pool: &DbPool, is_sqlite: bool) -> Result<()> {
     if v < 17 { apply_v17(pool).await?; v = 17; set_schema_version(pool, v).await?; }
     if v < 18 { apply_v18(pool).await?; v = 18; set_schema_version(pool, v).await?; }
     if v < 19 { apply_v19(pool).await?; v = 19; set_schema_version(pool, v).await?; }
+    if v < 20 { apply_v20(pool).await?; v = 20; set_schema_version(pool, v).await?; }
 
     Ok(())
 }
@@ -621,6 +724,38 @@ pub(crate) async fn apply_v19(pool: &DbPool) -> Result<()> {
     Ok(())
 }
 
+// Migration 20 (#60): installation settings move to their own table, and
+// auto-update gets a table to remember its attempts in. The
+// timezone lived on every admin row (all kept identical, the oldest one read);
+// it moves to `settings` and the column goes. Safe to run again: if the process
+// stopped after the commit but before the version was stamped, the column is
+// already gone and only the (idempotent) table creation runs.
+pub(crate) async fn apply_v20(pool: &DbPool) -> Result<()> {
+    // Probed outside the transaction: on Postgres a failed statement aborts it.
+    let has_column = sqlx::query("SELECT timezone FROM admin_users LIMIT 0")
+        .execute(pool)
+        .await
+        .is_ok();
+    let mut tx = pool.begin().await?;
+    sqlx::query(SETTINGS_DDL).execute(&mut *tx).await?;
+    sqlx::query(UPDATE_ATTEMPTS_DDL).execute(&mut *tx).await?;
+    if has_column {
+        sqlx::query(
+            "INSERT INTO settings (key, value)
+             SELECT 'timezone', timezone FROM admin_users ORDER BY created_at ASC LIMIT 1
+             ON CONFLICT (key) DO NOTHING",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("ALTER TABLE admin_users DROP COLUMN timezone")
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    tracing::info!("DB migration v20 applied (settings table with the timezone, agent update attempts)");
+    Ok(())
+}
+
 // ── models ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -629,7 +764,6 @@ pub struct AdminUser {
     pub username: String,
     pub password_hash: String,
     pub created_at: i64,
-    pub timezone: String,
     pub must_change_password: bool,
 }
 
@@ -731,16 +865,13 @@ pub async fn create_admin(
     must_change_password: bool,
 ) -> Result<Uuid> {
     let id = Uuid::new_v4();
-    // New admins inherit the installation-wide timezone.
-    let timezone = get_admin_timezone(pool).await?;
     sqlx::query(
-        "INSERT INTO admin_users (id, username, password_hash, timezone, must_change_password, created_at)
-         VALUES ($1,$2,$3,$4,$5,$6)",
+        "INSERT INTO admin_users (id, username, password_hash, must_change_password, created_at)
+         VALUES ($1,$2,$3,$4,$5)",
     )
     .bind(id.to_string())
     .bind(username)
     .bind(password_hash)
-    .bind(timezone)
     .bind(must_change_password as i32)
     .bind(Utc::now().timestamp())
     .execute(pool)
@@ -754,14 +885,13 @@ fn row_to_admin_user(r: sqlx::any::AnyRow) -> AdminUser {
         username: r.get("username"),
         password_hash: r.get("password_hash"),
         created_at: r.get("created_at"),
-        timezone: r.get("timezone"),
         must_change_password: r.get::<i32, _>("must_change_password") != 0,
     }
 }
 
 pub async fn get_admin_by_username(pool: &DbPool, username: &str) -> Result<Option<AdminUser>> {
     let row = sqlx::query(
-        "SELECT id, username, password_hash, created_at, timezone, must_change_password
+        "SELECT id, username, password_hash, created_at, must_change_password
          FROM admin_users WHERE username=$1",
     )
     .bind(username)
@@ -772,7 +902,7 @@ pub async fn get_admin_by_username(pool: &DbPool, username: &str) -> Result<Opti
 
 pub async fn get_admin_user_by_id(pool: &DbPool, id: Uuid) -> Result<Option<AdminUser>> {
     let row = sqlx::query(
-        "SELECT id, username, password_hash, created_at, timezone, must_change_password
+        "SELECT id, username, password_hash, created_at, must_change_password
          FROM admin_users WHERE id=$1",
     )
     .bind(id.to_string())
@@ -783,7 +913,7 @@ pub async fn get_admin_user_by_id(pool: &DbPool, id: Uuid) -> Result<Option<Admi
 
 pub async fn list_admins(pool: &DbPool) -> Result<Vec<AdminUser>> {
     let rows = sqlx::query(
-        "SELECT id, username, password_hash, created_at, timezone, must_change_password
+        "SELECT id, username, password_hash, created_at, must_change_password
          FROM admin_users ORDER BY created_at ASC",
     )
     .fetch_all(pool)
@@ -849,22 +979,87 @@ pub async fn update_admin_password(
     Ok(())
 }
 
-/// The installation-wide timezone schedules are interpreted in. Every admin row
-/// carries the same value; read the original admin's for determinism.
-pub async fn get_admin_timezone(pool: &DbPool) -> Result<String> {
-    let tz: Option<String> =
-        sqlx::query_scalar("SELECT timezone FROM admin_users ORDER BY created_at ASC LIMIT 1")
+// ── settings ──────────────────────────────────────────────────────────────────
+
+/// Timezone schedules are interpreted in (an IANA name). Default: UTC.
+pub const SETTING_TIMEZONE: &str = "timezone";
+/// "true": agents older than the latest release are updated without asking (#60).
+/// Default: off.
+pub const SETTING_AUTO_UPDATE_AGENTS: &str = "auto_update_agents";
+
+pub async fn get_setting(pool: &DbPool, key: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT value FROM settings WHERE key=$1")
+        .bind(key)
         .fetch_optional(pool)
-        .await?;
-    Ok(tz.unwrap_or_else(|| "UTC".to_string()))
+        .await?)
 }
 
-/// Sets the installation-wide timezone (on every admin row, see `get_admin_timezone`).
-pub async fn set_admin_timezone(pool: &DbPool, timezone: &str) -> Result<()> {
-    sqlx::query("UPDATE admin_users SET timezone=$1")
-        .bind(timezone)
-        .execute(pool)
-        .await?;
+pub async fn set_setting(pool: &DbPool, key: &str, value: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ($1,$2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The installation-wide timezone schedules are interpreted in.
+pub async fn get_timezone(pool: &DbPool) -> Result<String> {
+    Ok(get_setting(pool, SETTING_TIMEZONE).await?.unwrap_or_else(|| "UTC".to_string()))
+}
+
+pub async fn set_timezone(pool: &DbPool, timezone: &str) -> Result<()> {
+    set_setting(pool, SETTING_TIMEZONE, timezone).await
+}
+
+pub async fn get_auto_update_agents(pool: &DbPool) -> Result<bool> {
+    Ok(get_setting(pool, SETTING_AUTO_UPDATE_AGENTS).await?.as_deref() == Some("true"))
+}
+
+pub async fn set_auto_update_agents(pool: &DbPool, on: bool) -> Result<()> {
+    set_setting(pool, SETTING_AUTO_UPDATE_AGENTS, if on { "true" } else { "false" }).await
+}
+
+/// Auto-update's last request to one agent (#60).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateAttempt {
+    pub release: String,
+    pub agent_version: String,
+    pub attempted_at: i64,
+}
+
+pub async fn get_update_attempt(pool: &DbPool, agent_id: Uuid) -> Result<Option<UpdateAttempt>> {
+    let row = sqlx::query(
+        "SELECT release, agent_version, attempted_at FROM agent_update_attempts WHERE agent_id=$1",
+    )
+    .bind(agent_id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| UpdateAttempt {
+        release: r.get("release"),
+        agent_version: r.get("agent_version"),
+        attempted_at: r.get("attempted_at"),
+    }))
+}
+
+pub async fn record_update_attempt(pool: &DbPool, agent_id: Uuid, attempt: &UpdateAttempt) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO agent_update_attempts (agent_id, release, agent_version, attempted_at)
+         VALUES ($1,$2,$3,$4)
+         ON CONFLICT (agent_id) DO UPDATE SET
+           release = excluded.release,
+           agent_version = excluded.agent_version,
+           attempted_at = excluded.attempted_at",
+    )
+    .bind(agent_id.to_string())
+    .bind(&attempt.release)
+    .bind(&attempt.agent_version)
+    .bind(attempt.attempted_at)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -2451,27 +2646,201 @@ mod tests {
 
         for name in ["original", "later"] {
             let a = get_admin_by_username(&pool, name).await.unwrap().unwrap();
-            assert_eq!(a.timezone, "Europe/Warsaw");
             assert!(!a.must_change_password);
+            // the column is gone by v20; read it directly at this stage
+            let tz: String = sqlx::query_scalar("SELECT timezone FROM admin_users WHERE username=$1")
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(tz, "Europe/Warsaw");
         }
     }
 
     #[tokio::test]
     async fn timezone_is_installation_wide() {
         let pool = test_pool().await;
-        let first = create_admin(&pool, "first", "hash", false).await.unwrap();
-        set_admin_timezone(&pool, "Europe/Berlin").await.unwrap();
+        // nothing set yet (fresh install, setup without a timezone)
+        assert_eq!(get_timezone(&pool).await.unwrap(), "UTC");
+        create_admin(&pool, "first", "hash", false).await.unwrap();
+        set_timezone(&pool, "Europe/Berlin").await.unwrap();
+        // a parent added later changes nothing about it, and a change is one value
+        create_admin(&pool, "second", "hash", true).await.unwrap();
+        assert_eq!(get_timezone(&pool).await.unwrap(), "Europe/Berlin");
+        set_timezone(&pool, "America/New_York").await.unwrap();
+        assert_eq!(get_timezone(&pool).await.unwrap(), "America/New_York");
+    }
 
-        // New admins inherit it...
-        let second = create_admin(&pool, "second", "hash", true).await.unwrap();
-        assert_eq!(get_admin_user_by_id(&pool, second).await.unwrap().unwrap().timezone, "Europe/Berlin");
+    #[tokio::test]
+    async fn auto_update_setting_defaults_off_and_round_trips() {
+        let pool = test_pool().await;
+        assert!(!get_auto_update_agents(&pool).await.unwrap());
+        set_auto_update_agents(&pool, true).await.unwrap();
+        assert!(get_auto_update_agents(&pool).await.unwrap());
+        set_auto_update_agents(&pool, false).await.unwrap();
+        assert!(!get_auto_update_agents(&pool).await.unwrap());
+    }
 
-        // ...and a change by anyone applies to everyone.
-        set_admin_timezone(&pool, "America/New_York").await.unwrap();
-        assert_eq!(get_admin_timezone(&pool).await.unwrap(), "America/New_York");
-        for id in [first, second] {
-            assert_eq!(get_admin_user_by_id(&pool, id).await.unwrap().unwrap().timezone, "America/New_York");
+    async fn has_admin_timezone_column(pool: &DbPool) -> bool {
+        sqlx::query("SELECT timezone FROM admin_users LIMIT 0").execute(pool).await.is_ok()
+    }
+
+    /// A v19 database: the current schema with the timezone still on admin_users.
+    async fn pool_at_v19_with_admins(admins: &[(&str, &str, i64)]) -> DbPool {
+        let pool = test_pool().await;
+        sqlx::query("DROP TABLE settings").execute(&pool).await.unwrap();
+        sqlx::query("DROP TABLE agent_update_attempts").execute(&pool).await.unwrap();
+        sqlx::query("ALTER TABLE admin_users ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (name, tz, created_at) in admins {
+            sqlx::query(
+                "INSERT INTO admin_users (id, username, password_hash, timezone, created_at) VALUES ($1,$2,'h',$3,$4)",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(*name)
+            .bind(*tz)
+            .bind(*created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
         }
+        set_schema_version(&pool, 19).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn migration_v20_moves_the_oldest_admins_timezone_and_drops_the_column() {
+        // inserted newest first: the order of the rows must not matter
+        let pool = pool_at_v19_with_admins(&[("dad", "UTC", 200), ("mom", "Europe/Warsaw", 100)]).await;
+
+        run_migrations(&pool, true).await.unwrap();
+
+        assert_eq!(get_timezone(&pool).await.unwrap(), "Europe/Warsaw");
+        assert!(!has_admin_timezone_column(&pool).await);
+        assert_eq!(get_schema_version(&pool, true).await.unwrap(), 20);
+        // and auto-update can record its attempts
+        let agent = upsert_agent_pending(&pool, "m1", "h", "UTC", "0.10.30").await.unwrap().id;
+        let attempt = UpdateAttempt { release: "0.10.31".into(), agent_version: "0.10.30".into(), attempted_at: 1 };
+        record_update_attempt(&pool, agent, &attempt).await.unwrap();
+        assert_eq!(get_update_attempt(&pool, agent).await.unwrap(), Some(attempt));
+        // the admins still log in and are listed as before
+        assert!(get_admin_by_username(&pool, "mom").await.unwrap().is_some());
+        assert_eq!(list_admins(&pool).await.unwrap().len(), 2);
+        // and new ones can be added
+        create_admin(&pool, "grandma", "h", true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_v20_can_run_again() {
+        let pool = pool_at_v19_with_admins(&[("mom", "Europe/Warsaw", 100)]).await;
+        apply_v20(&pool).await.unwrap();
+        // the process stopped before the version was stamped: v20 runs again
+        set_schema_version(&pool, 19).await.unwrap();
+        run_migrations(&pool, true).await.unwrap();
+        assert_eq!(get_timezone(&pool).await.unwrap(), "Europe/Warsaw");
+        assert_eq!(get_schema_version(&pool, true).await.unwrap(), 20);
+    }
+
+    #[tokio::test]
+    async fn migration_v20_without_admins_leaves_the_default() {
+        let pool = pool_at_v19_with_admins(&[]).await;
+        run_migrations(&pool, true).await.unwrap();
+        assert_eq!(get_setting(&pool, SETTING_TIMEZONE).await.unwrap(), None);
+        assert_eq!(get_timezone(&pool).await.unwrap(), "UTC");
+        assert!(!has_admin_timezone_column(&pool).await);
+    }
+
+    #[tokio::test]
+    async fn the_whole_ladder_from_v4_ends_with_the_timezone_in_settings() {
+        let pool = test_pool_before_v5().await;
+        insert_legacy_admin(&pool, "mom", "Europe/Warsaw", 1).await;
+        insert_legacy_admin(&pool, "dad", "UTC", 2).await;
+
+        create_tables(&pool).await.unwrap();
+        run_migrations(&pool, true).await.unwrap();
+
+        assert_eq!(get_schema_version(&pool, true).await.unwrap(), CURRENT_VERSION);
+        assert_eq!(get_timezone(&pool).await.unwrap(), "Europe/Warsaw");
+        assert!(!has_admin_timezone_column(&pool).await);
+        assert_eq!(list_admins(&pool).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_existing_database_is_backed_up_before_it_is_migrated() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("screenguard-test-{}", Uuid::new_v4()));
+        let db_path = dir.join("server.db");
+        let cfg = crate::config::ServerConfig {
+            db_path: db_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let backups = || -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.to_string_lossy().contains(".before-v"))
+                .collect()
+        };
+
+        // a fresh install: nothing to back up
+        let pool = open(&cfg).await.unwrap();
+        assert!(backups().is_empty());
+        // an install from before v20, with a parent
+        create_admin(&pool, "mom", "h", false).await.unwrap();
+        sqlx::query("ALTER TABLE admin_users ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Europe/Warsaw'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        set_schema_version(&pool, 19).await.unwrap();
+        pool.close().await;
+
+        // the upgrade: one backup, private, holding the pre-upgrade data
+        let pool = open(&cfg).await.unwrap();
+        let found = backups();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].to_string_lossy().contains(".before-v20-"));
+        assert_eq!(std::fs::metadata(&found[0]).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(get_timezone(&pool).await.unwrap(), "Europe/Warsaw");
+        pool.close().await;
+        let old = sqlx::AnyPool::connect(&format!("sqlite:{}", found[0].display())).await.unwrap();
+        let v: i32 = sqlx::query_scalar("SELECT version FROM _schema_version").fetch_one(&old).await.unwrap();
+        assert_eq!(v, 19);
+        assert!(has_admin_timezone_column(&old).await);
+        old.close().await;
+
+        // the next start: already current, no new backup
+        let pool = open(&cfg).await.unwrap();
+        assert_eq!(backups().len(), 1);
+        pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server whose migration keeps failing is restarted over and over: only
+    /// the first start of an upgrade makes a copy.
+    #[tokio::test]
+    async fn only_one_backup_per_upgrade() {
+        let dir = std::env::temp_dir().join(format!("screenguard-test-{}", Uuid::new_v4()));
+        let db_path = dir.join("server.db");
+        let cfg = crate::config::ServerConfig {
+            db_path: db_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let pool = open(&cfg).await.unwrap();
+        create_admin(&pool, "mom", "h", false).await.unwrap();
+        pool.close().await;
+        // as if an earlier start of this upgrade had made one already
+        std::fs::write(dir.join(format!("server.db.before-v{CURRENT_VERSION}-20260101-000000")), b"x").unwrap();
+        let pool = sqlx::AnyPool::connect(&format!("sqlite:{}", db_path.display())).await.unwrap();
+        set_schema_version(&pool, CURRENT_VERSION - 1).await.unwrap();
+        backup_before_migration(&pool, &db_path).await.unwrap();
+        pool.close().await;
+        let copies = std::fs::read_dir(&dir).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".before-v"))
+            .count();
+        assert_eq!(copies, 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

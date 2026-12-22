@@ -20,7 +20,7 @@
               {% for region, zones in timezones %}
                 <optgroup label="{{ region }}">
                   {% for tz in zones %}
-                    <option value="{{ tz }}" {% if me.timezone == tz %}selected{% endif %}>{{ tz }}</option>
+                    <option value="{{ tz }}" {% if settings.timezone == tz %}selected{% endif %}>{{ tz }}</option>
                   {% endfor %}
                 </optgroup>
               {% endfor %}
@@ -28,11 +28,29 @@
           </div>
           <button type="submit" class="btn btn-primary">{{ t('settings.btn_save') }}</button>
         </form>
-        {% if me.timezone %}
+        {% if settings.timezone %}
         <p class="mt-2 mb-0 text-secondary" style="font-size:12px">
-          {{ t('settings.current_timezone') }}: <strong>{{ me.timezone }}</strong>
+          {{ t('settings.current_timezone') }}: <strong>{{ settings.timezone }}</strong>
         </p>
         {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-md-6">
+    <div class="card">
+      <div class="card-header">{{ t('settings.card_updates') }}</div>
+      <div class="card-body">
+        <form method="post">
+          <input type="hidden" name="form" value="auto_update">
+          <div class="form-check form-switch mb-1">
+            <input class="form-check-input" type="checkbox" name="auto_update" value="on" id="auto-update-toggle"
+                   {% if settings.auto_update_agents %}checked{% endif %}>
+            <label class="form-check-label" for="auto-update-toggle">{{ t('settings.auto_update') }}</label>
+          </div>
+          <p class="text-secondary mb-3" style="font-size:12px">{{ t('settings.auto_update_hint') }}</p>
+          <button type="submit" class="btn btn-primary">{{ t('settings.btn_save') }}</button>
+        </form>
       </div>
     </div>
   </div>

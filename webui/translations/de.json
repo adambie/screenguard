@@ -398,5 +398,13 @@
   "profile.btn_restore_time": "Heutige Zeit wiederherstellen",
   "flash.parent_locked_today": "Gesperrt bis Mitternacht.",
   "flash.parent_locked": "Gesperrt, bis Sie entsperren.",
-  "flash.parent_unlocked": "Entsperrt."
+  "flash.parent_unlocked": "Entsperrt.",
+
+  "login.updates_label": "Agent-Updates",
+  "login.updates_auto": "Agenten automatisch aktualisieren",
+  "login.updates_manual": "Nur wenn ich auf „Agenten aktualisieren“ klicke",
+  "login.updates_hint": "Sie können das später in den Einstellungen ändern.",
+  "settings.card_updates": "Agent-Updates",
+  "settings.auto_update": "Agenten automatisch aktualisieren",
+  "settings.auto_update_hint": "Wenn eine neue Version erscheint, aktualisiert sich jeder Agent, sobald er online ist, und startet neu. Auf einem Rechner, auf dem auch der Server läuft, wird der Server ebenfalls aktualisiert."
 }

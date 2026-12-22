@@ -398,5 +398,13 @@
   "profile.btn_restore_time": "Przywróć dzisiejszy czas",
   "flash.parent_locked_today": "Zablokowano do północy.",
   "flash.parent_locked": "Zablokowano do odblokowania.",
-  "flash.parent_unlocked": "Odblokowano."
+  "flash.parent_unlocked": "Odblokowano.",
+
+  "login.updates_label": "Aktualizacje agentów",
+  "login.updates_auto": "Aktualizuj agentów automatycznie",
+  "login.updates_manual": "Tylko gdy kliknę Aktualizuj agenta",
+  "login.updates_hint": "Możesz to później zmienić w Ustawieniach.",
+  "settings.card_updates": "Aktualizacje agentów",
+  "settings.auto_update": "Aktualizuj agentów automatycznie",
+  "settings.auto_update_hint": "Gdy pojawi się nowa wersja, każdy agent zaktualizuje się, gdy tylko będzie online, i uruchomi się ponownie. Na komputerze, na którym działa też serwer, serwer również zostanie zaktualizowany."
 }

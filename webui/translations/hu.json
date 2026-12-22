@@ -408,5 +408,13 @@
   "profile.btn_restore_time": "A mai idő visszaállítása",
   "flash.parent_locked_today": "Zárolva éjfélig.",
   "flash.parent_locked": "Zárolva, amíg fel nem oldod.",
-  "flash.parent_unlocked": "Feloldva."
+  "flash.parent_unlocked": "Feloldva.",
+
+  "login.updates_label": "Ügynök frissítések",
+  "login.updates_auto": "Ügynökök automatikus frissítése",
+  "login.updates_manual": "Csak ha az Ügynök frissítése gombra kattintok",
+  "login.updates_hint": "Ezt később a Beállításokban módosíthatod.",
+  "settings.card_updates": "Ügynök frissítések",
+  "settings.auto_update": "Ügynökök automatikus frissítése",
+  "settings.auto_update_hint": "Új verzió megjelenésekor minden ügynök frissül, amint online van, majd újraindul. Azon a gépen, amelyen a szerver is fut, a szerver is frissül."
 }

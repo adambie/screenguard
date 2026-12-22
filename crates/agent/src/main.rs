@@ -17,6 +17,7 @@ mod nftables;
 mod pairing;
 mod session_kill;
 mod status_dbus;
+mod tray_start;
 mod users;
 mod web_filter;
 mod ws_client;
@@ -402,6 +403,8 @@ async fn main() -> Result<()> {
 
     let _ = libsystemd::daemon::notify(false, &[libsystemd::daemon::NotifyState::Ready]);
     tracing::info!("Agent ready");
+    // Bring the tray back for children already logged in: an update stops it (#60).
+    tray_start::spawn();
 
     if let Some(watchdog_dur) = libsystemd::daemon::watchdog_enabled(false) {
         let interval = watchdog_dur / 2;

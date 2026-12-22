@@ -2,6 +2,7 @@ pub mod api;
 pub mod app_approvals;
 pub mod app_groups;
 pub mod app_usage;
+pub mod auto_update;
 pub mod config;
 pub mod db;
 pub mod release_check;
@@ -51,6 +52,7 @@ pub async fn run() -> Result<()> {
 
     let github_repo: &'static str = cfg.github_repo.leak();
     release_check::spawn_updater(github_repo, state.latest_agent_release.clone());
+    auto_update::spawn(state.clone());
 
     let _mdns = if cfg.enable_mdns {
         Some(register_mdns(cfg.listen_port))

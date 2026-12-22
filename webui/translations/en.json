@@ -407,5 +407,13 @@
   "profile.btn_restore_time": "Restore today's time",
   "flash.parent_locked_today": "Locked until midnight.",
   "flash.parent_locked": "Locked until you unlock.",
-  "flash.parent_unlocked": "Unlocked."
+  "flash.parent_unlocked": "Unlocked.",
+
+  "login.updates_label": "Agent updates",
+  "login.updates_auto": "Update agents automatically",
+  "login.updates_manual": "Only when I click Update agent",
+  "login.updates_hint": "You can change this later in Settings.",
+  "settings.card_updates": "Agent updates",
+  "settings.auto_update": "Update agents automatically",
+  "settings.auto_update_hint": "When a new version is released, each agent updates itself as soon as it is online, and restarts. On a computer that also runs the server, the server is updated too."
 }

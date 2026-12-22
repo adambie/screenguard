@@ -51,6 +51,7 @@ async fn handle_ws_inner(socket: WebSocket, state: Arc<AppState>, bearer: Option
     };
 
     let envelope = WssMessage::from_json(&first_text)?;
+    let agent_version: Option<String>;
     let (machine_id, agent_db_id) = match envelope.msg_type.as_str() {
         MSG_PAIRING_REQUEST => {
             let req: PairingRequest = envelope.parse_payload()?;
@@ -96,6 +97,7 @@ async fn handle_ws_inner(socket: WebSocket, state: Arc<AppState>, bearer: Option
                     return Ok(());
                 }
             }
+            agent_version = Some(hello.agent_version.clone());
             handle_agent_hello(hello, &state, out_tx.clone()).await?
         }
         other => {
@@ -111,6 +113,8 @@ async fn handle_ws_inner(socket: WebSocket, state: Arc<AppState>, bearer: Option
         outbound_tx: out_tx,
         conn_id,
     }).await;
+    // Optional auto-update (#60): an outdated agent is asked to update right away.
+    crate::auto_update::maybe_update_agent(&state, DEFAULT_TENANT, agent_db_id, agent_version.as_deref()).await;
 
     let result = message_loop(&mut stream, &state, agent_db_id, &machine_id).await;
 
@@ -310,7 +314,7 @@ async fn handle_agent_message(
                 .map(|u| (u.local_uid, u.active_seconds_since_last))
                 .collect();
 
-            let admin_tz = db::get_admin_timezone(&state.db).await.unwrap_or_else(|_| "UTC".to_string());
+            let admin_tz = db::get_timezone(&state.db).await.unwrap_or_else(|_| "UTC".to_string());
             let entries = remaining::calculate_remaining_for_agent(
                 &state.db,
                 agent_id,

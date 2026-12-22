@@ -524,9 +524,31 @@ trait StatusNotifierWatcher {
 
 // ── main ──────────────────────────────────────────────────────────────────────
 
+/// Well-known name the running tray holds on the session bus.
+const TRAY_BUS_NAME: &str = "org.screenguard.Tray";
+
+/// Takes `TRAY_BUS_NAME` without queueing: false if another tray holds it.
+async fn claim_single_instance(conn: &Connection) -> zbus::Result<bool> {
+    use zbus::fdo::{RequestNameFlags, RequestNameReply};
+    match conn.request_name_with_flags(TRAY_BUS_NAME, RequestNameFlags::DoNotQueue.into()).await {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => Ok(true),
+        Ok(_) | Err(zbus::Error::NameTaken) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let uid = read_uid();
+
+    // One tray per user session. The agent starts the tray for sessions already
+    // open when it starts (after an update the old tray is stopped), and the
+    // desktop's autostart starts one at login: whichever comes second leaves.
+    let conn = Connection::session().await?;
+    if !claim_single_instance(&conn).await? {
+        eprintln!("screenguard-tray is already running in this session");
+        return Ok(());
+    }
 
     // Connect to system bus and wait for agent service.
     let sys_conn = Connection::system().await?;
@@ -557,7 +579,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pid = std::process::id();
     let service_name = format!("org.kde.StatusNotifierItem-{pid}-1");
 
-    let conn = Connection::session().await?;
     conn.request_name(service_name.as_str()).await?;
 
     conn.object_server()

@@ -19,6 +19,25 @@
               <label class="form-label">{{ t('login.password') }}</label>
               <input name="password" type="password" class="form-control" required>
             </div>
+            <fieldset class="mb-3">
+              <legend class="form-label fs-6 mb-1">{{ t('login.updates_label') }}</legend>
+              <div class="form-check">
+                <input class="form-check-input" type="radio" name="auto_update" id="auto_update_on" value="on" required>
+                <label class="form-check-label" for="auto_update_on">{{ t('login.updates_auto') }}</label>
+              </div>
+              <div class="form-check">
+                <input class="form-check-input" type="radio" name="auto_update" id="auto_update_off" value="off" required>
+                <label class="form-check-label" for="auto_update_off">{{ t('login.updates_manual') }}</label>
+              </div>
+              <div class="form-text">{{ t('login.updates_hint') }}</div>
+            </fieldset>
+            <input type="hidden" name="timezone" id="setup_timezone">
+            <script>
+              try {
+                document.getElementById('setup_timezone').value =
+                  Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+              } catch (e) {}
+            </script>
             <button class="btn btn-primary w-100">{{ t('login.setup_button') }}</button>
           </form>
         {% else %}
