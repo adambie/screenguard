@@ -117,6 +117,21 @@ fn reset(db: &Db, server_url: Option<&str>, webui_url: Option<&str>) -> Result<(
     Ok(())
 }
 
+/// A paired agent starts offline: it enforces its cached rules until the server
+/// answers, and the first connection switches it online (#57). The mode saved at
+/// shutdown is no guide: only a dropped connection switches it to offline, so an
+/// agent stopped while online and then started without reaching the server (no
+/// network, server down or moved) stayed online, waiting for answers that never
+/// came, and applied no limit. An agent already offline keeps its offline_since.
+/// Returns whether the mode changed.
+fn start_offline(db: &Db) -> Result<bool> {
+    if db.get_agent_mode()? == AgentMode::Online {
+        db.set_agent_mode(AgentMode::Offline)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// The server address to show: the one paired with, else the one to pair with.
 fn current_server(db: &Db) -> Result<Option<String>> {
     if let Some(conn) = db.get_server_connection()? {
@@ -337,6 +352,9 @@ async fn main() -> Result<()> {
     } else {
         let conn = {
             let db = db.lock().await;
+            if start_offline(&db)? {
+                tracing::info!("Using cached rules until the server answers");
+            }
             db.get_server_connection()?.context(
                 "Paired but no server_connection record found — run with --reset to re-pair",
             )?
@@ -435,8 +453,27 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{arg_value, current_server, reset, same_server, should_rebind};
-    use crate::db::{self, Db, ServerConnection};
+    use super::{arg_value, current_server, reset, same_server, should_rebind, start_offline};
+    use crate::db::{self, AgentMode, Db, ServerConnection};
+
+    #[test]
+    fn agent_stopped_online_starts_offline() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        db.set_agent_mode(AgentMode::Online).unwrap();
+        assert!(start_offline(&db).unwrap());
+        assert_eq!(db.get_agent_mode().unwrap(), AgentMode::Offline);
+        assert!(db.get_offline_since().unwrap().is_some());
+    }
+
+    #[test]
+    fn agent_already_offline_keeps_offline_since() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        db.set_agent_mode(AgentMode::Offline).unwrap();
+        db.conn_for_test().execute("UPDATE agent_state SET offline_since = 1000", []).unwrap();
+        assert!(!start_offline(&db).unwrap());
+        assert_eq!(db.get_agent_mode().unwrap(), AgentMode::Offline);
+        assert_eq!(db.get_offline_since().unwrap(), Some(1000));
+    }
 
     fn args(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()

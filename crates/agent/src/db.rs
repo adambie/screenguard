@@ -908,6 +908,12 @@ impl Db {
     }
 
     #[allow(dead_code)]
+    /// Raw connection, for tests outside this module that need to set up odd state.
+    #[cfg(test)]
+    pub fn conn_for_test(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn get_offline_since(&self) -> Result<Option<i64>> {
         let val: Option<i64> = self.conn.query_row(
             "SELECT offline_since FROM agent_state WHERE id = 1",
