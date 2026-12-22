@@ -81,6 +81,8 @@ Each app is in at most one group. An app placed in a group by hand stays there; 
 
 When a group's time runs out the child gets warnings, then "*Dota 2 will close in 10 seconds*", and the app is closed: it is asked to quit (SIGTERM to its main process, as at logout — browsers may offer to restore the session next time) and forced after 10 more seconds if it doesn't. Starting it again closes it right away. On a blocked day, and for apps in **Blocked**, the app is closed at once. Only the app's own processes are closed — never other apps, the desktop, or other users' programs.
 
+The tray icon lists every group with a limit today below the screen time left — "*Games: 25m left*", "*Games: time's up*", "*Social: not allowed today*" — in its tooltip and, for desktops that show no tooltip (GNOME), in its menu. Once ScreenGuard locks the session (screen time is up), only the lock message is shown.
+
 ## Blocking new apps
 
 With **Block new apps** on, an app the child starts for the first time is closed and the server puts it into the **Blocked** group; the child sees "*Your parents were asked to allow …*". Apps started automatically at login are left alone. Apps already used when you switch it on stay as they are — if nothing has been used yet, every app would be blocked, so let a new profile run for a while first. New apps started while the computer is offline are reported when it reconnects.

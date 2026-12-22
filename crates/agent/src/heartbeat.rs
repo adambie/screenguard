@@ -556,6 +556,10 @@ impl HeartbeatLoop {
             }
             status.insert(u.uid, s);
         }
+        drop(db);
+        if let Some(handle) = &self.status_handle {
+            handle.set_app_groups(&status).await;
+        }
         self.group_status = status;
     }
 
