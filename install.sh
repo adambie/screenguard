@@ -66,6 +66,53 @@ is_placeholder_email() {
     [[ ${1,,} =~ @(.+\.)?example\.(com|org|net)$ ]]
 }
 
+# How the docs run this script; used in the hints it prints.
+RUN_CMD="curl -fsSL ${RELEASES_URL}/install.sh | sudo bash -s --"
+
+# Web UI address for an agent paired with server address $1: same host, port 5000
+# (or WEBUI_PORT). The tray's "Open Admin Page" opens it.
+webui_url_for() {
+    local host
+    host=$(echo "$1" | sed 's|^[a-z]*://||;s|:.*||;s|/.*||')
+    echo "http://${host}:${WEBUI_PORT:-5000}"
+}
+
+# Wait for the agent to find the server and open a pairing request — local and
+# cloud alike: both servers require the code to accept the machine. Sets
+# PAIRING_CODE: the code, "(already paired)", or empty if not reached yet.
+wait_for_pairing_code() {
+    info "Waiting for the agent to contact the server..."
+    for _ in $(seq 30); do
+        if PAIRING_CODE=$("${INSTALL_DIR}/screenguard-agent" --show-pairing-code 2>/dev/null); then
+            return 0
+        elif [[ $? -eq 3 ]]; then
+            PAIRING_CODE="(already paired)"
+            return 0
+        fi
+        PAIRING_CODE=""
+        sleep 1
+    done
+}
+
+print_pairing_code() {
+    if [[ $PAIRING_CODE == "(already paired)" ]]; then
+        echo -e "  Pairing: this machine is already paired with the server."
+    elif [[ -n $PAIRING_CODE ]]; then
+        echo
+        echo -e "  ${BOLD}Pairing code: ${PAIRING_CODE}${RESET}"
+        echo -e "  In the web UI open Agents, click Accept on this machine and enter the code."
+        echo -e "  The code is valid for 5 minutes; a new one is issued after that. Show the current one with:"
+        echo -e "    sudo screenguard-agent --show-pairing-code"
+    else
+        echo -e "  Pairing: the agent hasn't reached the server yet. Once it does, show its code with:"
+        echo -e "    sudo screenguard-agent --show-pairing-code"
+        echo -e "  then enter it in the web UI (Agents → Accept)."
+        if [[ -n $CLOUD_ACCOUNT ]]; then
+            echo -e "  If no code ever appears, check that ${CLOUD_ACCOUNT} is your family's confirmed sign-up email."
+        fi
+    fi
+}
+
 MODE="install"
 DB_URL=""
 CLOUD_ACCOUNT=""
@@ -73,6 +120,7 @@ for arg in "$@"; do
     case $arg in
         --update)    MODE="update"    ;;
         --uninstall) MODE="uninstall" ;;
+        --reset)     MODE="reset"     ;;
         --db-url=*)  DB_URL="${arg#--db-url=}" ;;
         --cloud-account=*)
             CLOUD_ACCOUNT="${arg#--cloud-account=}"
@@ -81,9 +129,10 @@ for arg in "$@"; do
                 && error "--cloud-account=${CLOUD_ACCOUNT} is the example from the instructions. Replace it with the email you signed up to ScreenGuard Cloud with."
             ;;
         --help|-h)
-            echo "Usage: sudo bash install.sh [--update | --uninstall] [--db-url=<postgres://...>] [--cloud-account=<email>]"
+            echo "Usage: sudo bash install.sh [--update | --reset | --uninstall] [--db-url=<postgres://...>] [--cloud-account=<email>]"
             echo "  (no flag)                 Fresh install — interactive, SQLite by default"
             echo "  --update                  Download latest binaries, restart services"
+            echo "  --reset                   Pair the agent again, e.g. with a server at a new address"
             echo "  --uninstall               Stop services and remove all ScreenGuard files"
             echo "  --db-url=<URL>            Use Postgres instead of SQLite (server only)"
             echo "                            Example: --db-url=postgres://user:pass@host/dbname"
@@ -133,8 +182,17 @@ if [[ $MODE == uninstall ]]; then
     fi
     [[ $WEBUI_INSTALLED -eq 1 ]] && echo "  • screenguard-webui (${WEBUI_DIR}) and systemd unit"
     echo "  • Systemd units in ${SYSTEMD_DIR}/"
-    echo
-    echo "  Config and data directories will be removed only if you confirm separately."
+    # Agent only: config and data belong to the agent alone, so they go too. With a
+    # server here they also hold its database, which is never deleted unasked.
+    AGENT_ONLY=0
+    [[ $AGENT_INSTALLED -eq 1 && $SERVER_INSTALLED -eq 0 && $WEBUI_INSTALLED -eq 0 \
+        && ! -f "${DATA_DIR}/server.db" ]] && AGENT_ONLY=1
+    if [[ $AGENT_ONLY -eq 1 ]]; then
+        echo "  • Config ${CONFIG_DIR}/ and data ${DATA_DIR}/ (pairing, cached rules, usage)"
+    else
+        echo
+        echo "  Config and data directories will be removed only if you confirm separately."
+    fi
     echo
 
     confirm "Proceed with uninstall?" n || { echo "Aborted."; exit 0; }
@@ -187,15 +245,20 @@ if [[ $MODE == uninstall ]]; then
         info "Restored /etc/nsswitch.conf hosts line"
     fi
 
-    echo
-    if confirm "Also remove config directory ${CONFIG_DIR}/ (agent.toml, server.toml)?" n; then
-        rm -rf "${CONFIG_DIR}"
-        info "Removed ${CONFIG_DIR}"
-    fi
-    if [[ -d "${DATA_DIR}" ]]; then
-        if confirm "Also remove data directory ${DATA_DIR}/ (database — this deletes all profiles, schedules, usage history)?" n; then
-            rm -rf "${DATA_DIR}"
-            info "Removed ${DATA_DIR}"
+    if [[ $AGENT_ONLY -eq 1 ]]; then
+        rm -rf "${CONFIG_DIR}" "${DATA_DIR}"
+        info "Removed ${CONFIG_DIR} and ${DATA_DIR}"
+    else
+        echo
+        if confirm "Also remove config directory ${CONFIG_DIR}/ (agent.toml, server.toml)?" n; then
+            rm -rf "${CONFIG_DIR}"
+            info "Removed ${CONFIG_DIR}"
+        fi
+        if [[ -d "${DATA_DIR}" ]]; then
+            if confirm "Also remove data directory ${DATA_DIR}/ (database — this deletes all profiles, schedules, usage history)?" n; then
+                rm -rf "${DATA_DIR}"
+                info "Removed ${DATA_DIR}"
+            fi
         fi
     fi
 
@@ -331,8 +394,114 @@ if [[ $MODE == update ]]; then
 fi
 
 # ════════════════════════════════════════════════════════════════════════════
+# RESET — pair the agent again, e.g. with a server at a new address (#56)
+# ════════════════════════════════════════════════════════════════════════════
+if [[ $MODE == reset ]]; then
+    header "ScreenGuard agent reset"
+    [[ -f "${INSTALL_DIR}/screenguard-agent" ]] \
+        || error "The agent is not installed on this machine. Run without --reset to install it."
+    # An agent from before --show-server would ignore the flag and start up as a
+    # second agent instead of answering. (The flag itself is compiled into
+    # integer compares; this message of the new --reset is stored as text.)
+    grep -qa 'with mDNS on its next start' "${INSTALL_DIR}/screenguard-agent" \
+        || error "This agent is too old to be reset this way. Update it first: ${RUN_CMD} --update"
+
+    CURRENT_SERVER=$("${INSTALL_DIR}/screenguard-agent" --show-server 2>/dev/null) || CURRENT_SERVER=""
+    CLOUD_ACCOUNT=$(sed -nE 's/^[[:space:]]*cloud_account[[:space:]]*=[[:space:]]*"?([^"#]*)"?.*/\1/p' \
+        "${CONFIG_DIR}/agent.toml" 2>/dev/null | head -1 | xargs) || CLOUD_ACCOUNT=""
+
+    if [[ -n $CURRENT_SERVER ]]; then
+        info "This agent is paired with the server at ${CURRENT_SERVER}"
+    else
+        info "This agent is not paired with a server."
+    fi
+    echo "  It will forget that pairing and pair again; the server has to accept it with"
+    echo "  a new pairing code. Rules and usage it already has stay on this machine."
+
+    SERVER_URL=""
+    if [[ -n $CLOUD_ACCOUNT ]]; then
+        info "Cloud mode: it pairs again with cloud account ${CLOUD_ACCOUNT}"
+    else
+        header "How should the agent find the server?"
+        echo "  1) mDNS auto-discovery  — server broadcasts itself on the local network"
+        echo "  2) Fixed URL            — you know the server's address"
+        echo
+        while true; do
+            ask "Enter choice [1-2]" disc "$([[ -n $CURRENT_SERVER ]] && echo 2 || echo 1)"
+            case $disc in
+                1) SERVER_URL=""; break ;;
+                2)
+                    ask "Server URL (e.g. http://192.168.1.100:8080)" SERVER_URL "$CURRENT_SERVER"
+                    [[ -n $SERVER_URL ]] && break || warn "URL cannot be empty"
+                    ;;
+                *) warn "Please enter 1 or 2" ;;
+            esac
+        done
+    fi
+
+    echo
+    if [[ -n $SERVER_URL ]]; then
+        confirm "Pair this agent again with ${SERVER_URL}?" || { echo "Aborted."; exit 0; }
+    elif [[ -z $CLOUD_ACCOUNT ]]; then
+        confirm "Pair this agent again with a server found by mDNS?" || { echo "Aborted."; exit 0; }
+    else
+        confirm "Pair this agent again?" || { echo "Aborted."; exit 0; }
+    fi
+
+    systemctl stop screenguard-agent 2>/dev/null || true
+    RESET_ARGS=(--reset)
+    if [[ -n $SERVER_URL ]]; then
+        RESET_ARGS+=("--server-url=${SERVER_URL}" "--webui-url=$(webui_url_for "$SERVER_URL")")
+    fi
+    "${INSTALL_DIR}/screenguard-agent" "${RESET_ARGS[@]}" || error "Agent reset failed"
+    # Installs from before the address moved to the agent database kept it in
+    # agent.toml; there it would win again over mDNS, so retire those lines.
+    if [[ -f "${CONFIG_DIR}/agent.toml" ]] \
+        && grep -qE '^[[:space:]]*(server_url|webui_url)[[:space:]]*=' "${CONFIG_DIR}/agent.toml"; then
+        sed -i -E 's/^[[:space:]]*(server_url|webui_url)[[:space:]]*=.*/# & (not used any more: the address is set by install.sh --reset)/' \
+            "${CONFIG_DIR}/agent.toml"
+        info "Commented out the old server address in ${CONFIG_DIR}/agent.toml"
+    fi
+    systemctl start screenguard-agent
+    info "screenguard-agent restarted"
+
+    PAIRING_CODE=""
+    wait_for_pairing_code
+    header "Done!"
+    print_pairing_code
+    echo
+    exit 0
+fi
+
+# ════════════════════════════════════════════════════════════════════════════
 # INSTALL (fresh)
 # ════════════════════════════════════════════════════════════════════════════
+# Running the installer again is not a way to change an installation: say what
+# is here and how to update, reset or remove it, and change nothing.
+AGENT_INSTALLED=0; SERVER_INSTALLED=0; WEBUI_INSTALLED=0
+[[ -f "${INSTALL_DIR}/screenguard-agent"  ]] && AGENT_INSTALLED=1
+[[ -f "${INSTALL_DIR}/screenguard-server" ]] && SERVER_INSTALLED=1
+[[ -f "${WEBUI_DIR}/app.py"               ]] && WEBUI_INSTALLED=1
+if [[ $AGENT_INSTALLED -eq 1 || $SERVER_INSTALLED -eq 1 || $WEBUI_INSTALLED -eq 1 ]]; then
+    header "ScreenGuard is already installed on this machine:"
+    [[ $AGENT_INSTALLED  -eq 1 ]] && echo "  • agent"
+    [[ $SERVER_INSTALLED -eq 1 ]] && echo "  • server"
+    [[ $WEBUI_INSTALLED  -eq 1 ]] && echo "  • web UI"
+    echo
+    echo "  Nothing was changed. Run this script again with one of these:"
+    echo
+    echo "  Update to the latest release (keeps settings and pairing):"
+    echo "    ${RUN_CMD} --update"
+    if [[ $AGENT_INSTALLED -eq 1 ]]; then
+        echo "  Pair the agent again, e.g. with a server at a new address:"
+        echo "    ${RUN_CMD} --reset"
+    fi
+    echo "  Remove ScreenGuard:"
+    echo "    ${RUN_CMD} --uninstall"
+    echo
+    exit 0
+fi
+
 header "ScreenGuard installer"
 echo "  GitHub: https://github.com/${REPO}"
 echo
@@ -581,18 +750,14 @@ if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
 cloud_account = "${CLOUD_ACCOUNT}"
 # cloud_url = "wss://api.screenguard.cc/ws"   # override the endpoint if needed
 EOF
-        elif [[ -n $SERVER_URL ]]; then
-            _server_host=$(echo "$SERVER_URL" | sed 's|^[a-z]*://||;s|:.*||;s|/.*||')
-            _webui_port=${WEBUI_PORT:-5000}
-            cat > "${CONFIG_DIR}/agent.toml" <<EOF
-server_url = "${SERVER_URL}"
-webui_url = "http://${_server_host}:${_webui_port}"
-EOF
         else
+            # The server address is not kept here but in the agent's database,
+            # with its pairing (#56); set below.
             cat > "${CONFIG_DIR}/agent.toml" <<EOF
-# server_url = "http://192.168.1.100:8080"
-# Leave commented out to use mDNS auto-discovery.
-# webui_url = "http://192.168.1.100:5000"
+# ScreenGuard agent settings.
+# The server address is stored with the agent's pairing. To pair with another
+# server (or the same one at a new address) run:
+#   ${RUN_CMD} --reset
 #
 # Cloud mode (experimental): report to the hosted service instead of a LAN server.
 # cloud_account = "you@example.com"
@@ -609,6 +774,15 @@ EOF
 
     cp "${TMP}/screenguard-agent.service" "${SYSTEMD_DIR}/screenguard-agent.service"
     info "Installed systemd unit: screenguard-agent.service"
+
+    # Start with no pairing (a database kept from an earlier install may hold
+    # one) and the server to pair with, if one was given (#56).
+    RESET_ARGS=(--reset)
+    if [[ -n $SERVER_URL ]]; then
+        RESET_ARGS+=("--server-url=${SERVER_URL}" "--webui-url=$(webui_url_for "$SERVER_URL")")
+    fi
+    "${INSTALL_DIR}/screenguard-agent" "${RESET_ARGS[@]}" >/dev/null || error "Could not set up the agent database"
+    [[ -n $SERVER_URL ]] && info "The agent will pair with ${SERVER_URL}"
 
     # Web content filtering requires nftables.
     if ! command -v nft &>/dev/null; then
@@ -649,20 +823,7 @@ PAIRING_CODE=""
 if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
     systemctl enable --now screenguard-agent
     info "screenguard-agent enabled and started"
-    # Wait for the agent to find the server and open a pairing request — local
-    # and cloud alike: both servers require the code to accept the machine.
-    # Exit status 3 = already paired (e.g. reinstall over an existing pairing).
-    info "Waiting for the agent to contact the server..."
-    for _ in $(seq 30); do
-        if PAIRING_CODE=$("${INSTALL_DIR}/screenguard-agent" --show-pairing-code 2>/dev/null); then
-            break
-        elif [[ $? -eq 3 ]]; then
-            PAIRING_CODE="(already paired)"
-            break
-        fi
-        PAIRING_CODE=""
-        sleep 1
-    done
+    wait_for_pairing_code
 fi
 
 # ── done ──────────────────────────────────────────────────────────────────────
@@ -693,30 +854,15 @@ fi
 if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
     echo -e "  Logs:    journalctl -u screenguard-agent -f"
     echo -e "  Config:  ${CONFIG_DIR}/agent.toml"
-    echo -e "  Reset:   screenguard-agent --reset"
     if [[ -n $CLOUD_ACCOUNT ]]; then
         echo
         echo -e "  Cloud mode (experimental): account ${CLOUD_ACCOUNT}"
     fi
-    if [[ $PAIRING_CODE == "(already paired)" ]]; then
-        echo -e "  Pairing: this machine is already paired with the server."
-    elif [[ -n $PAIRING_CODE ]]; then
-        echo
-        echo -e "  ${BOLD}Pairing code: ${PAIRING_CODE}${RESET}"
-        echo -e "  In the web UI open Agents, click Accept on this machine and enter the code."
-        echo -e "  The code is valid for 5 minutes; a new one is issued after that. Show the current one with:"
-        echo -e "    sudo screenguard-agent --show-pairing-code"
-    else
-        echo -e "  Pairing: the agent hasn't reached the server yet. Once it does, show its code with:"
-        echo -e "    sudo screenguard-agent --show-pairing-code"
-        echo -e "  then enter it in the web UI (Agents → Accept)."
-        if [[ -n $CLOUD_ACCOUNT ]]; then
-            echo -e "  If no code ever appears, check that ${CLOUD_ACCOUNT} is your family's confirmed sign-up email."
-        fi
-    fi
+    print_pairing_code
 fi
 
 echo
-echo -e "  To update later:    sudo bash install.sh --update"
-echo -e "  To uninstall later: sudo bash install.sh --uninstall"
+echo -e "  To update later:    ${RUN_CMD} --update"
+[[ ${INSTALL_AGENT:-0} -eq 1 ]] && echo -e "  To change server:   ${RUN_CMD} --reset"
+echo -e "  To uninstall later: ${RUN_CMD} --uninstall"
 echo

@@ -36,6 +36,10 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 /// connect kept the agent offline for up to 5 minutes after the wifi came back.
 const MAX_RETRY_WHILE_UNREACHABLE: u64 = 30;
 
+/// Every how many failed connects in a row the "cannot reach the server" hint is
+/// logged (the first failure included): about every 5 min while unreachable.
+const UNREACHABLE_HINT_EVERY: u32 = 10;
+
 /// Seconds to wait before the next attempt.
 fn retry_delay(idx: usize, connect_failed: bool) -> u64 {
     let delay = BACKOFF_STEPS[idx.min(BACKOFF_STEPS.len() - 1)];
@@ -66,12 +70,14 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
 
     tokio::spawn(async move {
         let mut backoff_idx = 0usize;
+        let mut failed_in_row = 0u32;
 
         loop {
             let connect_failed;
             match connect_authenticated(&server_url, &auth_token).await {
                 Ok((mut write, mut read)) => {
                     connect_failed = false;
+                    failed_in_row = 0;
                     tracing::info!("WebSocket connected to {server_url}");
                     let connected_at = std::time::Instant::now();
                     let _ = connection_tx.send(ConnectionEvent::Connected).await;
@@ -160,6 +166,14 @@ pub fn spawn(server_url: String, auth_token: String) -> WsClient {
                 Err(e) => {
                     connect_failed = true;
                     tracing::warn!("WebSocket connection failed: {e}");
+                    if failed_in_row.is_multiple_of(UNREACHABLE_HINT_EVERY) {
+                        tracing::warn!(
+                            "Cannot reach the server at {server_url}. If its address changed, \
+                             pair this agent again with: {}",
+                            crate::RESET_COMMAND
+                        );
+                    }
+                    failed_in_row += 1;
                 }
             }
 

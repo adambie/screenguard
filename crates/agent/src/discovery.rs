@@ -64,7 +64,7 @@ pub async fn resolve_server_url(configured_url: Option<&str>) -> Result<Option<S
     discover_server().await
 }
 
-fn ensure_ws_path(url: &str) -> String {
+pub fn ensure_ws_path(url: &str) -> String {
     let url = url
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);

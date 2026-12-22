@@ -26,6 +26,10 @@ use db::{AgentMode, Db, ServerConnection};
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
 
+/// How to pair the agent with another server (or a new address), for log hints.
+pub const RESET_COMMAND: &str = "curl -fsSL \
+    https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash -s -- --reset";
+
 /// Read `--flag value` or `--flag=value` out of the raw args (no clap in this crate).
 fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut it = args.iter();
@@ -96,6 +100,50 @@ fn show_pairing_code() -> i32 {
     }
 }
 
+/// Clears the pairing and replaces the stored server and web UI address: the
+/// agent pairs again on its next start. Cached rules and usage stay.
+fn reset(db: &Db, server_url: Option<&str>, webui_url: Option<&str>) -> Result<()> {
+    let server_url = server_url.map(str::trim).filter(|s| !s.is_empty()).map(discovery::ensure_ws_path);
+    let webui_url = webui_url.map(str::trim).filter(|s| !s.is_empty());
+    db.reset_pairing()?;
+    db.set_setting(db::SETTING_SERVER_URL, server_url.as_deref())?;
+    db.set_setting(db::SETTING_WEBUI_URL, webui_url)?;
+    match &server_url {
+        Some(url) => println!("Agent reset. It will pair with {} on its next start.", wss_to_http(url)),
+        // install.sh --reset greps the binary for "with mDNS on its next start" to
+        // tell this agent from an older one: keep that text when rewording.
+        None => println!("Agent reset. It will look for the server with mDNS on its next start."),
+    }
+    Ok(())
+}
+
+/// The server address to show: the one paired with, else the one to pair with.
+fn current_server(db: &Db) -> Result<Option<String>> {
+    if let Some(conn) = db.get_server_connection()? {
+        return Ok(Some(conn.server_url));
+    }
+    db.get_setting(db::SETTING_SERVER_URL)
+}
+
+fn show_server() -> i32 {
+    match Db::open(None).and_then(|db| current_server(&db)) {
+        Ok(Some(url)) => {
+            println!("{}", wss_to_http(&url));
+            0
+        }
+        Ok(None) => 2,
+        Err(e) => {
+            eprintln!("Cannot read agent state ({e:#}). Run this as root (sudo).");
+            1
+        }
+    }
+}
+
+/// Whether two server addresses name the same endpoint (scheme and `/ws` aside).
+fn same_server(a: &str, b: &str) -> bool {
+    wss_to_http(&discovery::ensure_ws_path(a)) == wss_to_http(&discovery::ensure_ws_path(b))
+}
+
 fn wss_to_http(url: &str) -> String {
     let s = url.replacen("wss://", "https://", 1).replacen("ws://", "http://", 1);
     if let Some((scheme, rest)) = s.split_once("//") {
@@ -156,11 +204,17 @@ async fn main() -> Result<()> {
         std::process::exit(show_pairing_code());
     }
 
-    // Handle --reset: clear pairing state and exit.
+    // Handle --show-server: print the server address this agent is paired with
+    // (or will pair with) and exit. Exit status: 0 = printed, 2 = none set.
+    if args.iter().any(|a| a == "--show-server") {
+        std::process::exit(show_server());
+    }
+
+    // Handle --reset [--server-url=URL] [--webui-url=URL]: clear the pairing, set
+    // the server to pair with next (none ⇒ mDNS discovery) and exit (#56).
     if args.iter().any(|a| a == "--reset") {
         let db = Db::open(None).context("Failed to open agent database")?;
-        db.reset_pairing()?;
-        println!("Agent reset. Re-run without --reset to start pairing.");
+        reset(&db, arg_value(&args, "--server-url"), arg_value(&args, "--webui-url"))?;
         return Ok(());
     }
 
@@ -255,7 +309,11 @@ async fn main() -> Result<()> {
             url
         } else {
             tracing::info!("Agent is unpaired, starting discovery + pairing flow");
-            discovery::resolve_server_url(cfg.server_url.as_deref())
+            // The installer stores the address in the database (#56); agent.toml's
+            // server_url only counts for installs made before that.
+            let configured = db.lock().await.get_setting(db::SETTING_SERVER_URL)?
+                .or_else(|| cfg.server_url.clone());
+            discovery::resolve_server_url(configured.as_deref())
                 .await?
                 .context("Could not discover or connect to a management server")?
         };
@@ -283,13 +341,23 @@ async fn main() -> Result<()> {
                 "Paired but no server_connection record found — run with --reset to re-pair",
             )?
         };
+        if let Some(toml_url) = cfg.server_url.as_deref().filter(|u| !same_server(u, &conn.server_url)) {
+            tracing::warn!(
+                "agent.toml says server_url = {toml_url}, but this agent is paired with {} and keeps \
+                 using it. To move it to another server run: {RESET_COMMAND}",
+                wss_to_http(&conn.server_url)
+            );
+        }
         (conn.server_url, conn.auth_token)
     };
 
     tracing::info!("Connecting to server at {server_url}");
 
     let status_handle = {
-        let http_url = cfg.webui_url.clone().unwrap_or_else(|| wss_to_http(&server_url));
+        let stored_webui = db.lock().await.get_setting(db::SETTING_WEBUI_URL)?;
+        let http_url = stored_webui
+            .or_else(|| cfg.webui_url.clone())
+            .unwrap_or_else(|| wss_to_http(&server_url));
         match status_dbus::start(http_url).await {
             Ok(h) => {
                 tracing::info!("Tray D-Bus interface registered");
@@ -367,10 +435,48 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{arg_value, should_rebind};
+    use super::{arg_value, current_server, reset, same_server, should_rebind};
+    use crate::db::{self, Db, ServerConnection};
 
     fn args(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn same_server_ignores_scheme_form_and_ws_path() {
+        assert!(same_server("http://10.0.0.5:8080", "ws://10.0.0.5:8080/ws"));
+        assert!(same_server("http://10.0.0.5:8080/", "ws://10.0.0.5:8080/ws"));
+        assert!(!same_server("http://10.0.0.6:8080", "ws://10.0.0.5:8080/ws"));
+    }
+
+    #[test]
+    fn reset_with_new_address_drops_pairing_and_stores_it() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        db.save_server_connection(&ServerConnection {
+            server_url: "ws://old:8080/ws".into(),
+            auth_token: "t".into(),
+            agent_id: "a".into(),
+            cloud_account: None,
+        }).unwrap();
+        db.set_setting(db::SETTING_WEBUI_URL, Some("http://old:5000")).unwrap();
+
+        reset(&db, Some("http://new:8080"), Some("http://new:5000")).unwrap();
+
+        assert!(db.get_server_connection().unwrap().is_none());
+        assert_eq!(current_server(&db).unwrap().as_deref(), Some("ws://new:8080/ws"));
+        assert_eq!(db.get_setting(db::SETTING_WEBUI_URL).unwrap().as_deref(), Some("http://new:5000"));
+    }
+
+    #[test]
+    fn reset_without_address_falls_back_to_discovery() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        db.set_setting(db::SETTING_SERVER_URL, Some("ws://old:8080/ws")).unwrap();
+        db.set_setting(db::SETTING_WEBUI_URL, Some("http://old:5000")).unwrap();
+
+        reset(&db, Some(""), None).unwrap();
+
+        assert_eq!(current_server(&db).unwrap(), None);
+        assert_eq!(db.get_setting(db::SETTING_WEBUI_URL).unwrap(), None);
     }
 
     #[test]

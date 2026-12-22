@@ -17,7 +17,9 @@ For the hosted service instead of your own server, see [Cloud mode](cloud.md).
 curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash
 ```
 
-The installer asks whether to install the **agent**, the **server** (optionally with the **web UI**, port 5000), or **both**, then configures and starts the systemd services. For an agent it asks how to reach the server: mDNS auto-discovery, a fixed URL, or a cloud account.
+The installer asks whether to install the **agent**, the **server** (optionally with the **web UI**, port 5000), or **both**, then configures and starts the systemd services. For an agent it asks how to reach the server: mDNS auto-discovery, a fixed URL, or a cloud account. A fixed URL is stored with the agent's pairing, not in `agent.toml`.
+
+Running the installer again on a machine that already has ScreenGuard changes nothing: it lists what is installed and points to `--update`, `--reset` and `--uninstall`.
 
 **Update** — downloads the latest binaries, replaces them and restarts the services; configs are not touched:
 
@@ -27,7 +29,13 @@ curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/insta
 
 Agents can also be updated from the web UI (Agents → Update); see [what the agent does](how-it-works.md#what-a-server-can-ask-the-agent-to-do).
 
-**Uninstall** — you are asked separately whether to remove the config directory and the database:
+**Reset** — the agent forgets its pairing and pairs again, for example with a server that got a new address. It asks for the server (showing the current address), and the server has to accept the machine again with a new pairing code. Rules and usage the agent already has stay:
+
+```bash
+curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash -s -- --reset
+```
+
+**Uninstall** — on an agent-only machine everything goes, including `/etc/screenguard` and `/var/lib/screenguard`. Where the server or web UI is installed, you are asked separately whether to remove the config directory and the database:
 
 ```bash
 curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash -s -- --uninstall
@@ -62,16 +70,11 @@ image: ghcr.io/adambie/screenguard-webui:v0.10.17
 
 To build from source instead, use the commented `build:` lines in the compose file.
 
-**Changing the server port:** with host networking a `ports:` mapping has no effect, so set `SCREENGUARD_SERVER_PORT` on the server (e.g. `"8089"`) and point the web UI's `SERVER_URL` at the same port (`http://127.0.0.1:8089`). Agents using mDNS pick up the new port automatically; agents with a fixed `server_url` need it updated.
+**Changing the server port:** with host networking a `ports:` mapping has no effect, so set `SCREENGUARD_SERVER_PORT` on the server (e.g. `"8089"`) and point the web UI's `SERVER_URL` at the same port (`http://127.0.0.1:8089`). Agents using mDNS pick up the new port automatically; agents given a fixed URL need [pairing again](#re-pairing-an-agent) with the new one.
 
 ### Postgres — `docker-compose.postgres.yml`
 
-Runs a Postgres container next to the server. It uses bridge networking, so **mDNS auto-discovery does not work** — point each agent at the server:
-
-```toml
-# /etc/screenguard/agent.toml on each child's computer
-server_url = "ws://<server-host-ip>:8080"
-```
+Runs a Postgres container next to the server. It uses bridge networking, so **mDNS auto-discovery does not work** — when installing each agent, choose **Fixed URL** and enter `http://<server-host-ip>:8080`.
 
 ```bash
 # Download docker-compose.postgres.yml, edit it and replace "change-me-in-production" with strong secrets
@@ -117,10 +120,9 @@ jwt_expiry_hours = 24
 
 ### Agent — `/etc/screenguard/agent.toml`
 
-```toml
-# Leave commented out to use mDNS auto-discovery:
-# server_url = "http://192.168.1.100:8080"
+The server address is not set here: the installer stores it with the agent's pairing, and `--reset` changes it ([re-pairing](#re-pairing-an-agent)). A `server_url` line from an older install is used only by an agent that is not paired yet.
 
+```toml
 heartbeat_interval  = 10    # seconds
 user_scan_interval  = 300   # seconds
 cache_ttl_hours     = 48
@@ -158,11 +160,12 @@ journalctl -u screenguard-agent -f
 
 ## Re-pairing an agent
 
-To pair an agent again (e.g. after moving to a different server):
+To pair an agent again, for example after moving to a different server or when the server got a new address, run the installer with `--reset`:
 
 ```bash
-sudo screenguard-agent --reset
-sudo systemctl restart screenguard-agent
+curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash -s -- --reset
 ```
+
+It shows the server the agent is paired with, asks for the new one (mDNS or a fixed URL), and prints the pairing code to accept in the web UI. Editing `agent.toml` does not move a paired agent: for safety it only talks to the server it was accepted by. The installer's `--reset` runs `screenguard-agent --reset --server-url=<url>` underneath; `sudo screenguard-agent --show-server` shows the current address.
 
 To show the current pairing code again: `sudo screenguard-agent --show-pairing-code` (agents older than 0.10.17: `sudo journalctl -u screenguard-agent | grep 'PAIRING CODE' | tail -1`).

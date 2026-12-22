@@ -78,6 +78,14 @@ impl Db {
                 PRIMARY KEY (local_uid, date, app_id)
             )",
         );
+        // Server and web UI address set by the installer (#56): the agent pairs with
+        // the server named here, and agent.toml no longer carries the address.
+        let _ = self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS agent_settings (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )",
+        );
         // Format of the cached config (see CONFIG_FORMAT); 0 on older DBs.
         let _ = self.conn.execute_batch(
             "ALTER TABLE config_meta ADD COLUMN config_format INTEGER NOT NULL DEFAULT 0",
@@ -287,6 +295,36 @@ impl Db {
             [],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+}
+
+// ── agent_settings ────────────────────────────────────────────────────────────
+
+/// Server address to pair with, as the installer gave it (#56).
+pub const SETTING_SERVER_URL: &str = "server_url";
+/// Web UI address the tray's "Open Admin Page" opens.
+pub const SETTING_WEBUI_URL: &str = "webui_url";
+
+impl Db {
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare("SELECT value FROM agent_settings WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        Ok(match rows.next()? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        })
+    }
+
+    /// Stores `value` under `key`; `None` removes it.
+    pub fn set_setting(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(v) => self.conn.execute(
+                "INSERT OR REPLACE INTO agent_settings (key, value) VALUES (?1, ?2)",
+                params![key, v],
+            )?,
+            None => self.conn.execute("DELETE FROM agent_settings WHERE key = ?1", params![key])?,
+        };
         Ok(())
     }
 }
@@ -1031,7 +1069,7 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentMode, Db, ServerConnection};
+    use super::{AgentMode, Db, ServerConnection, SETTING_SERVER_URL, SETTING_WEBUI_URL};
     use common::models::{UserConfig, UserStatus};
     use rusqlite::Connection;
     use uuid::Uuid;
@@ -1318,6 +1356,21 @@ mod tests {
         assert_eq!(db.get_agent_mode().unwrap(), AgentMode::Unpaired);
         // Hardware capability describes the machine, not the tenant — kept.
         assert_eq!(db.get_capability("web_filter").unwrap(), Some(true));
+    }
+
+    #[test]
+    fn settings_store_replace_and_remove() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        assert_eq!(db.get_setting(SETTING_SERVER_URL).unwrap(), None);
+        db.set_setting(SETTING_SERVER_URL, Some("ws://a:8080/ws")).unwrap();
+        db.set_setting(SETTING_SERVER_URL, Some("ws://b:8080/ws")).unwrap();
+        assert_eq!(db.get_setting(SETTING_SERVER_URL).unwrap().as_deref(), Some("ws://b:8080/ws"));
+        db.set_setting(SETTING_SERVER_URL, None).unwrap();
+        assert_eq!(db.get_setting(SETTING_SERVER_URL).unwrap(), None);
+        // reset_pairing leaves the address alone: the CLI decides what replaces it
+        db.set_setting(SETTING_WEBUI_URL, Some("http://a:5000")).unwrap();
+        db.reset_pairing().unwrap();
+        assert_eq!(db.get_setting(SETTING_WEBUI_URL).unwrap().as_deref(), Some("http://a:5000"));
     }
 
     #[test]
