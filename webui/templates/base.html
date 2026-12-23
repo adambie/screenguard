@@ -375,7 +375,7 @@
 
 <div class="container-xl py-4 pb-5">
   {% if server_release and server_release.update_available %}
-    <div class="alert alert-info alert-dismissible mb-3" role="alert" id="sg-server-update"
+    <div class="alert alert-secondary alert-dismissible mb-3" role="alert" id="sg-server-update"
          data-release="{{ server_release.latest }}">
       <strong>{{ t('update.available', latest=server_release.latest, version=server_release.version) }}</strong>
       {% if server_release.agents_wait %}<div>{{ t('update.agents_wait') }}</div>{% endif %}
