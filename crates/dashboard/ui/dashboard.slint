@@ -453,6 +453,20 @@ component Segmented inherits Rectangle {
     height: 36px;
     border-radius: Theme.radius;
     background: Theme.inset;
+    // Tab reaches it; the arrow keys move the choice
+    forward-focus: fs;
+    fs := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow && selected > 0 { picked(selected - 1); return accept; }
+            if e.text == Key.RightArrow && selected < items.length - 1 { picked(selected + 1); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        border-radius: Theme.radius;
+        border-width: fs.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+    }
     HorizontalLayout {
         padding: 3px;
         spacing: 3px;
