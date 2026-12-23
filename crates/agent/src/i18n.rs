@@ -302,16 +302,16 @@ pub fn notif_app_needs_approval_title(lang: &str) -> &'static str {
     }
 }
 
-/// "Your parent was asked whether you may use Dota 2."
+/// A new app was closed; nothing was sent: "Dota 2 is new on this computer. To use it, ask your parents in the ScreenGuard window."
 pub fn notif_app_needs_approval_body(lang: &str, app: &str) -> String {
     match lang {
-        "es" => format!("Se ha pedido a tus padres que permitan {app}."),
-        "fr" => format!("Une demande a été envoyée à tes parents pour {app}."),
-        "de" => format!("Deine Eltern wurden gefragt, ob du {app} benutzen darfst."),
-        "pt" => format!("Foi pedido aos teus pais que permitam {app}."),
-        "pl" => format!("Wysłano rodzicom prośbę o zgodę na {app}."),
-        "hu" => format!("Megkértük a szüleidet, hogy engedélyezzék ezt: {app}."),
-        _ => format!("Your parents were asked to allow {app}."),
+        "es" => format!("{app} es nueva en este ordenador. Para usarla, pide permiso a tus padres en la ventana de ScreenGuard."),
+        "fr" => format!("{app} est nouvelle sur cet ordinateur. Pour l'utiliser, demande à tes parents dans la fenêtre ScreenGuard."),
+        "de" => format!("{app} ist neu auf diesem Computer. Um sie zu nutzen, frag deine Eltern im ScreenGuard-Fenster."),
+        "pt" => format!("{app} é nova neste computador. Para a usar, pede aos teus pais na janela do ScreenGuard."),
+        "pl" => format!("{app} to nowa aplikacja na tym komputerze. Aby jej używać, poproś rodziców w oknie ScreenGuard."),
+        "hu" => format!("{app} új ezen a gépen. Ha használni szeretnéd, kérd meg a szüleidet a ScreenGuard ablakában."),
+        _ => format!("{app} is new on this computer. To use it, ask your parents in the ScreenGuard window."),
     }
 }
 
@@ -440,13 +440,13 @@ pub fn notif_app_block_list_title(lang: &str, app: &str) -> String {
 
 pub fn notif_app_block_list_body(lang: &str) -> &'static str {
     match lang {
-        "es" => "Tus padres han bloqueado esta app.",
-        "fr" => "Tes parents ont bloqué cette app.",
-        "de" => "Deine Eltern haben diese App gesperrt.",
-        "pt" => "Os teus pais bloquearam esta app.",
-        "pl" => "Rodzice zablokowali tę aplikację.",
-        "hu" => "A szüleid letiltották ezt az alkalmazást.",
-        _ => "Your parents blocked this app.",
+        "es" => "Tus padres han bloqueado esta app. Puedes pedírsela en la ventana de ScreenGuard.",
+        "fr" => "Tes parents ont bloqué cette app. Tu peux la leur demander dans la fenêtre ScreenGuard.",
+        "de" => "Deine Eltern haben diese App gesperrt. Du kannst sie im ScreenGuard-Fenster darum bitten.",
+        "pt" => "Os teus pais bloquearam esta app. Podes pedi-la na janela do ScreenGuard.",
+        "pl" => "Rodzice zablokowali tę aplikację. Możesz poprosić ich o nią w oknie ScreenGuard.",
+        "hu" => "A szüleid letiltották ezt az alkalmazást. A ScreenGuard ablakában megkérheted őket.",
+        _ => "Your parents blocked this app. You can ask them for it in the ScreenGuard window.",
     }
 }
 
@@ -457,7 +457,7 @@ mod block_list_tests {
     #[test]
     fn block_list_wording() {
         assert_eq!(notif_app_block_list_title("pl", "Firefox"), "Aplikacja Firefox jest zablokowana");
-        assert_eq!(notif_app_block_list_body("pl"), "Rodzice zablokowali tę aplikację.");
+        assert!(notif_app_block_list_body("pl").starts_with("Rodzice zablokowali tę aplikację."));
         assert_eq!(notif_app_block_list_title("xx", "Firefox"), "Firefox is blocked");
         assert_eq!(group_name(Some("blocked"), "Blocked", "pl"), "Zablokowane");
         // renamed by a parent: kept as typed

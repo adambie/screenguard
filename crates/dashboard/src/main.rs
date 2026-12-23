@@ -3,6 +3,7 @@
 //! settings. Starting it while one runs in the session closes that one, so the
 //! tray icon toggles the window.
 
+mod ask;
 mod i18n;
 mod view;
 
@@ -10,7 +11,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use common::child_usage::{ChildUsage, TotalUsage};
+use common::child_usage::{ChildExtra, ChildUsage, TotalUsage};
 use common::usage_history::UsageHistory;
 use common::tray_settings::{Theme as ThemeSetting, TraySettings};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -32,6 +33,9 @@ trait Agent {
     async fn status2(&self, uid: u32) -> zbus::Result<(i64, String, u64, String, String, bool)>;
     async fn usage(&self) -> zbus::Result<String>;
     async fn history(&self) -> zbus::Result<String>;
+    async fn extra(&self) -> zbus::Result<String>;
+    async fn request_time(&self, minutes: u32, group_id: &str) -> zbus::Result<()>;
+    async fn request_app(&self, app_id: &str) -> zbus::Result<()>;
 }
 
 #[proxy(interface = "org.screenguard.Dashboard1", default_service = "org.screenguard.Dashboard", default_path = "/org/screenguard/Dashboard")]
@@ -71,6 +75,29 @@ struct Model {
     /// The counter whose last 7 days are shown; never saved, so the window
     /// always opens on today.
     week_key: Option<String>,
+    /// Pass, request and closed apps; `None` from agents without `Extra`.
+    extra: Option<ChildExtra>,
+    /// The ask view: chosen target (index into `ask::targets`) and amount.
+    ask_target: usize,
+    ask_amount: usize,
+    /// A request is on its way to the agent.
+    ask_busy: bool,
+    /// Why the agent refused, in the ask view.
+    ask_message: String,
+    /// "Sent" or a refusal, in "Closed today".
+    closed_message: String,
+}
+
+/// The agent's refusal code from a failed call (see `common::child_usage::refusal`).
+fn refusal_code(e: &zbus::Error) -> String {
+    match e {
+        zbus::Error::MethodError(_, Some(msg), _) => msg.clone(),
+        _ => common::child_usage::refusal::SEND_FAILED.into(),
+    }
+}
+
+fn lang_of(m: &Model) -> &str {
+    if m.usage.language.is_empty() { "en" } else { m.usage.language.as_str() }
 }
 
 fn uid() -> u32 {
@@ -184,6 +211,14 @@ fn strings(w: &DashboardWindow, lang: &str, name: &str) {
     w.set_s_week_total(tr(lang, K::WeekTotal).to_uppercase().into());
     w.set_s_daily_average(tr(lang, K::DailyAverage).to_uppercase().into());
     w.set_s_most_used(tr(lang, K::MostUsed).to_uppercase().into());
+    w.set_s_ask_more(tr(lang, K::AskMoreTime).into());
+    w.set_s_ask_sub(tr(lang, K::AskSub).into());
+    w.set_s_more_for(tr(lang, K::MoreTimeFor).to_uppercase().into());
+    w.set_s_how_much(tr(lang, K::HowMuch).to_uppercase().into());
+    w.set_s_ask_hint(tr(lang, K::AskHint).into());
+    w.set_s_closed_today(tr(lang, K::ClosedToday).into());
+    w.set_s_closed_sub(tr(lang, K::ClosedSub).into());
+    w.set_s_closed_hint(tr(lang, K::ClosedHint).into());
     let themes: Vec<SharedString> = [K::ThemeSystem, K::ThemeLight, K::ThemeDark].iter().map(|k| tr(lang, *k).into()).collect();
     if let Some(m) = update_list(w.get_s_themes(), themes) {
         w.set_s_themes(m);
@@ -257,6 +292,7 @@ fn render(w: &DashboardWindow, m: &Model, name: &str) {
 
     w.set_can_open(m.history_ok);
     render_week(w, m);
+    render_ask(w, m, lang);
 
     let s = view::settings_view(&m.usage, &m.settings);
     w.set_chosen_mode(s.chosen_mode);
@@ -276,6 +312,53 @@ fn render(w: &DashboardWindow, m: &Model, name: &str) {
         ThemeSetting::Dark => true,
     };
     w.global::<Theme>().set_dark(dark);
+}
+
+/// Asking the parents: the button, the banner, the ask view, closed apps.
+fn render_ask(w: &DashboardWindow, m: &Model, lang: &str) {
+    let e = m.extra.as_ref();
+    let b = ask::ask_button(&m.usage, e);
+    w.set_ask_button(AskButtonData { visible: b.visible, enabled: b.enabled, primary: b.primary, label: b.label.into() });
+    w.set_banner(match ask::banner(&m.usage, e) {
+        Some(b) => BannerData { visible: true, tone: b.tone as i32, title: b.title.into(), body: b.body.into() },
+        None => BannerData::default(),
+    });
+    let (title, names) = ask::closed_summary(&m.usage, e).unwrap_or_default();
+    w.set_closed_title(title.into());
+    w.set_closed_names(names.into());
+    let targets: Vec<TargetData> = ask::targets(&m.usage).into_iter().map(|t| TargetData { key: t.key.into(), name: t.name.into(), left: t.left.into() }).collect();
+    w.set_ask_target(m.ask_target.min(targets.len().saturating_sub(1)) as i32);
+    if let Some(n) = update_list(w.get_ask_targets(), targets) {
+        w.set_ask_targets(n);
+    }
+    let amounts: Vec<SharedString> = ask::amount_labels(lang).into_iter().map(Into::into).collect();
+    if let Some(n) = update_list(w.get_ask_amounts(), amounts) {
+        w.set_ask_amounts(n);
+    }
+    w.set_ask_amount(m.ask_amount as i32);
+    w.set_ask_send(ask::send_label(lang, ask::AMOUNTS[m.ask_amount.min(ask::AMOUNTS.len() - 1)]).into());
+    w.set_ask_busy(m.ask_busy);
+    w.set_ask_message(m.ask_message.clone().into());
+    w.set_closed_message(m.closed_message.clone().into());
+    let closed: Vec<ClosedData> = ask::closed_rows(&m.usage, e)
+        .into_iter()
+        .map(|c| ClosedData {
+            id: c.id.into(),
+            name: c.name.into(),
+            status: c.status.into(),
+            action: c.action,
+            action_label: c.action_label.into(),
+            group_id: c.group_id.into(),
+            waiting: c.waiting,
+        })
+        .collect();
+    if let Some(n) = update_list(w.get_closed_apps(), closed) {
+        w.set_closed_apps(n);
+    }
+    // nothing left to show: back to today
+    if w.get_show_closed() && slint::Model::row_count(&w.get_closed_apps()) == 0 {
+        w.set_show_closed(false);
+    }
 }
 
 /// The week view, when one is open and its history has arrived.
@@ -315,7 +398,8 @@ fn render_week(w: &DashboardWindow, m: &Model) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
 
-    // `--demo <file.json> [--settings] [--history <file.json> --week <key>] [--name <n>]`:
+    // `--demo <file.json> [--settings] [--history <file.json> --week <key>]
+    // [--extra <file.json> [--ask | --closed]] [--name <n>]`:
     // show a saved `ChildUsage` (and `UsageHistory`) without the agent, for
     // screenshots and design work.
     let args: Vec<String> = std::env::args().collect();
@@ -328,18 +412,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(f)?)?),
             None => None,
         };
+        let extra: Option<ChildExtra> = match arg("--extra") {
+            Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(f)?)?),
+            None => None,
+        };
         let m = Model {
             usage,
             settings: TraySettings::load(),
             history_ok: history.is_some(),
             history,
             week_key: arg("--week"),
+            extra,
+            ask_amount: 1,
             ..Default::default()
         };
         let w = DashboardWindow::new()?;
         w.set_version(env!("SCREENGUARD_VERSION").into());
         w.set_show_settings(args.iter().any(|a| a == "--settings"));
         w.set_show_week(m.week_key.is_some());
+        w.set_show_ask(args.iter().any(|a| a == "--ask"));
+        w.set_show_closed(args.iter().any(|a| a == "--closed"));
         render(&w, &m, &arg("--name").unwrap_or_else(|| "Ola".into()));
         w.run()?;
         return Ok(());
@@ -378,7 +470,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let uid = uid();
     let name = Rc::new(display_name(uid));
-    let model = Arc::new(Mutex::new(Model { settings: TraySettings::load(), ..Default::default() }));
+    let model = Arc::new(Mutex::new(Model { settings: TraySettings::load(), ask_amount: 1, ..Default::default() }));
     let w = DashboardWindow::new()?;
     w.set_version(env!("SCREENGUARD_VERSION").into());
     render(&w, &model.lock().unwrap(), &name);
@@ -435,6 +527,106 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         w.on_close_week(move || model.lock().unwrap().week_key = None);
     }
 
+    // asking the parents: picks re-render; sending goes to the agent off the UI thread
+    let rerender = {
+        let (model, weak, name) = (model.clone(), w.as_weak(), name.clone());
+        Rc::new(move |f: &dyn Fn(&mut Model)| {
+            let mut m = model.lock().unwrap();
+            f(&mut m);
+            if let Some(w) = weak.upgrade() {
+                render(&w, &m, &name);
+            }
+        })
+    };
+    {
+        let (r, weak) = (rerender.clone(), w.as_weak());
+        w.on_open_ask(move |group| {
+            r(&|m| {
+                let targets = ask::targets(&m.usage);
+                m.ask_target = targets.iter().position(|t| t.key == group.as_str()).unwrap_or(0);
+                m.ask_message.clear();
+            });
+            if let Some(w) = weak.upgrade() {
+                w.set_show_ask(true);
+            }
+        });
+    }
+    let r = rerender.clone();
+    w.on_close_ask(move || r(&|m| m.ask_message.clear()));
+    let r = rerender.clone();
+    w.on_pick_target(move |i| r(&|m| m.ask_target = i.max(0) as usize));
+    let r = rerender.clone();
+    w.on_pick_amount(move |i| r(&|m| m.ask_amount = (i.max(0) as usize).min(ask::AMOUNTS.len() - 1)));
+    {
+        let (model, weak, name, wake, handle) = (model.clone(), w.as_weak(), name.clone(), wake.clone(), rt.handle().clone());
+        w.on_send_time(move || {
+            let (minutes, group) = {
+                let mut m = model.lock().unwrap();
+                if m.ask_busy {
+                    return;
+                }
+                let targets = ask::targets(&m.usage);
+                let Some(t) = targets.get(m.ask_target.min(targets.len().saturating_sub(1))) else { return };
+                m.ask_busy = true;
+                (ask::AMOUNTS[m.ask_amount.min(ask::AMOUNTS.len() - 1)], t.key.clone())
+            };
+            if let Some(w) = weak.upgrade() {
+                render(&w, &model.lock().unwrap(), &name);
+            }
+            let (model, weak, name, wake) = (model.clone(), weak.clone(), (*name).clone(), wake.clone());
+            handle.spawn(async move {
+                let result = match Connection::system().await {
+                    Ok(c) => match AgentProxy::new(&c).await {
+                        Ok(a) => a.request_time(minutes, &group).await,
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                wake.notify_one();
+                let _ = weak.upgrade_in_event_loop(move |w| {
+                    let mut m = model.lock().unwrap();
+                    m.ask_busy = false;
+                    match result {
+                        Ok(()) => {
+                            m.ask_message.clear();
+                            // the banner on today's view shows the wait
+                            w.set_show_ask(false);
+                        }
+                        Err(e) => m.ask_message = ask::refusal_text(lang_of(&m), &refusal_code(&e)),
+                    }
+                    render(&w, &m, &name);
+                });
+            });
+        });
+    }
+    {
+        let (model, weak, wake, handle) = (model.clone(), w.as_weak(), wake.clone(), rt.handle().clone());
+        let name = (*name).clone();
+        w.on_ask_app(move |app| {
+            let app = app.to_string();
+            let (model, weak, name, wake) = (model.clone(), weak.clone(), name.clone(), wake.clone());
+            handle.spawn(async move {
+                let result = match Connection::system().await {
+                    Ok(c) => match AgentProxy::new(&c).await {
+                        Ok(a) => a.request_app(&app).await,
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                wake.notify_one();
+                let _ = weak.upgrade_in_event_loop(move |w| {
+                    let mut m = model.lock().unwrap();
+                    let lang = lang_of(&m).to_string();
+                    m.closed_message = match result {
+                        Ok(()) => tr(&lang, K::AppSent).into(),
+                        Err(e) => ask::refusal_text(&lang, &refusal_code(&e)),
+                    };
+                    render(&w, &m, &name);
+                });
+            });
+        });
+    }
+
     // agent polling: every 3 s while the window is open
     {
         let (model, weak, name) = (model.clone(), w.as_weak(), (*name).clone());
@@ -464,6 +656,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (Some(a), true) => Some(a.history().await.ok().and_then(|j| serde_json::from_str::<UsageHistory>(&j).ok())),
                     _ => None,
                 };
+                let extra = match &agent {
+                    Some(a) => Some(a.extra().await.ok().and_then(|j| serde_json::from_str::<ChildExtra>(&j).ok())),
+                    None => None,
+                };
                 let dark = system_prefers_dark(&session).await;
                 {
                     let mut m = model.lock().unwrap();
@@ -476,6 +672,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if h.is_some() {
                             m.history = h;
                         }
+                    }
+                    if let Some(e) = extra {
+                        m.extra = e;
                     }
                     m.system_dark = dark;
                 }

@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
-use common::child_usage::{AppUsageView, ChildExtra, ChildUsage, GroupUsageView, TotalUsage};
-use common::messages::TimeRequest;
+use common::child_usage::{refusal, AppUsageView, ChildExtra, ChildUsage, GroupUsageView, TotalUsage};
+use common::messages::{AppRequest, TimeRequest};
 use tokio::sync::mpsc;
 use zbus::{interface, Connection};
 
@@ -45,6 +45,14 @@ fn child_usage(u: Option<&PerUid>) -> ChildUsage {
     }
 }
 
+/// A child's request on its way to the server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChildRequest {
+    Time(TimeRequest),
+    /// Allow an app closed today (new, or in the parents' Blocked group).
+    App(AppRequest),
+}
+
 struct Shared {
     per_uid: HashMap<u32, PerUid>,
     server_url: String,
@@ -53,35 +61,71 @@ struct Shared {
 struct AgentIface {
     shared: Arc<Mutex<Shared>>,
     db: Arc<Mutex<crate::db::Db>>,
-    /// Requests for more time on their way to the server.
-    requests: mpsc::Sender<TimeRequest>,
+    /// The children's requests on their way to the server.
+    requests: mpsc::Sender<ChildRequest>,
     last_request: Mutex<HashMap<u32, std::time::Instant>>,
+    last_app_request: Mutex<HashMap<u32, std::time::Instant>>,
 }
 
 /// A child can't flood the parent: one request in this long.
 const REQUEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Why a request for more time can't be sent; `None` if it can.
+/// Between two asks for apps: enough to stop a stuck key, not a child going
+/// down a list.
+const APP_REQUEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Why a request for more time can't be sent (a `refusal` code); `None` if it can.
 fn refuse_request(db: &crate::db::Db, uid: u32, minutes: u32, group_id: Option<&str>, today: &str) -> Option<&'static str> {
     if !(1..=240).contains(&minutes) {
-        return Some("minutes must be between 1 and 240");
+        return Some(refusal::BAD_MINUTES);
     }
     if !db.get_managed_uids().is_ok_and(|u| u.contains(&uid)) {
-        return Some("this account has no limits");
+        return Some(refusal::NOT_MANAGED);
     }
     if db.get_agent_mode().ok() != Some(crate::db::AgentMode::Online) {
-        return Some("offline: the request can't reach a parent");
+        return Some(refusal::OFFLINE);
     }
     if let Some(group) = group_id {
         let groups = db.get_cached_app_groups(uid, today).unwrap_or_default();
         if !groups.iter().any(|g| g.id == group) {
-            return Some("unknown app group");
+            return Some(refusal::UNKNOWN_GROUP);
         }
     }
     if db.get_time_request(uid, today).ok().flatten().is_some_and(|r| r.status == "pending") {
-        return Some("a request is already waiting for an answer");
+        return Some(refusal::WAITING);
     }
     None
+}
+
+/// The apps closed today that still can't open, as the window shows them.
+fn closed_views(db: &crate::db::Db, uid: u32, today: &str, groups: &[GroupUsageView]) -> Vec<common::child_usage::ClosedApp> {
+    let rows = db.closed_apps(uid, today).unwrap_or_default();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let config = db.get_cached_app_groups(uid, today).unwrap_or_default();
+    let approval = db.get_cached_app_approval(uid).ok().flatten();
+    let pass = db.pass_remaining(uid, today).is_ok_and(|s| s > 0);
+    crate::closed_apps::views(&rows, &config, approval.as_ref(), groups, pass)
+}
+
+/// Why asking for `app_id` can't go out (a `refusal` code); else the request.
+fn refuse_app_request(db: &crate::db::Db, uid: u32, app_id: &str, today: &str, groups: &[GroupUsageView]) -> Result<AppRequest, &'static str> {
+    if !db.get_managed_uids().is_ok_and(|u| u.contains(&uid)) {
+        return Err(refusal::NOT_MANAGED);
+    }
+    if db.get_agent_mode().ok() != Some(crate::db::AgentMode::Online) {
+        return Err(refusal::OFFLINE);
+    }
+    let closed = closed_views(db, uid, today, groups);
+    let Some(app) = closed.iter().find(|c| c.id == app_id && c.reason != "limit") else {
+        return Err(refusal::NOT_CLOSED);
+    };
+    if app.asked_at.is_some() {
+        return Err(refusal::ALREADY_ASKED);
+    }
+    let row = db.closed_apps(uid, today).unwrap_or_default().into_iter().find(|r| r.app_id == app_id).ok_or(refusal::NOT_CLOSED)?;
+    Ok(AppRequest { local_uid: uid, app_id: row.app_id, display_name: row.name, icon: row.icon, categories: row.categories })
 }
 
 /// The calling connection's uid, from the bus: never taken from an argument,
@@ -155,12 +199,40 @@ impl AgentIface {
         }
         let mut last = self.last_request.lock().await;
         if last.get(&uid).is_some_and(|t| t.elapsed() < REQUEST_PAUSE) {
-            return Err(zbus::fdo::Error::Failed("please wait a moment before asking again".into()));
+            return Err(zbus::fdo::Error::Failed(refusal::TOO_SOON.into()));
         }
         self.requests
-            .try_send(TimeRequest { local_uid: uid, minutes, group_id: group })
-            .map_err(|_| zbus::fdo::Error::Failed("could not send the request".into()))?;
+            .try_send(ChildRequest::Time(TimeRequest { local_uid: uid, minutes, group_id: group }))
+            .map_err(|_| zbus::fdo::Error::Failed(refusal::SEND_FAILED.into()))?;
         last.insert(uid, std::time::Instant::now());
+        Ok(())
+    }
+
+    /// Asks a parent to allow an app closed today: a new one, or one in the
+    /// parents' Blocked group. Opening such an app sends nothing by itself;
+    /// only this does. Refusals carry a `refusal` code.
+    async fn request_app(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        app_id: &str,
+    ) -> zbus::fdo::Result<()> {
+        let uid = caller_uid(&hdr, conn).await?;
+        let today = chrono::Local::now().date_naive().to_string();
+        let groups = self.shared.lock().await.per_uid.get(&uid).map(|u| u.groups.clone()).unwrap_or_default();
+        let db = self.db.lock().await;
+        let req = refuse_app_request(&db, uid, app_id, &today, &groups).map_err(|why| zbus::fdo::Error::Failed(why.into()))?;
+        let mut last = self.last_app_request.lock().await;
+        if last.get(&uid).is_some_and(|t| t.elapsed() < APP_REQUEST_PAUSE) {
+            return Err(zbus::fdo::Error::Failed(refusal::TOO_SOON.into()));
+        }
+        self.requests.try_send(ChildRequest::App(req)).map_err(|_| zbus::fdo::Error::Failed(refusal::SEND_FAILED.into()))?;
+        last.insert(uid, std::time::Instant::now());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+        if let Err(e) = db.set_app_asked(uid, &today, app_id, now) {
+            tracing::warn!("Noting the request for {app_id} failed: {e}");
+        }
+        tracing::info!("uid={uid}: asks the parents to allow {app_id}");
         Ok(())
     }
 
@@ -173,10 +245,13 @@ impl AgentIface {
     ) -> zbus::fdo::Result<String> {
         let uid = caller_uid(&hdr, conn).await?;
         let today = chrono::Local::now().date_naive().to_string();
+        let groups = self.shared.lock().await.per_uid.get(&uid).map(|u| u.groups.clone()).unwrap_or_default();
         let db = self.db.lock().await;
         let extra = ChildExtra {
             pass_remaining_seconds: db.pass_remaining(uid, &today).ok().filter(|&s| s > 0),
             request: db.get_time_request(uid, &today).ok().flatten(),
+            online: db.get_agent_mode().ok() == Some(crate::db::AgentMode::Online),
+            closed_apps: closed_views(&db, uid, &today, &groups),
         };
         serde_json::to_string(&extra).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
@@ -199,12 +274,12 @@ impl AgentIface {
 pub struct Handle {
     shared: Arc<Mutex<Shared>>,
     _conn: Connection,
-    requests: std::sync::Mutex<Option<mpsc::Receiver<TimeRequest>>>,
+    requests: std::sync::Mutex<Option<mpsc::Receiver<ChildRequest>>>,
 }
 
 impl Handle {
-    /// The children's requests for more time, for the one loop that sends them.
-    pub fn take_requests(&self) -> Option<mpsc::Receiver<TimeRequest>> {
+    /// The children's requests, for the one loop that sends them.
+    pub fn take_requests(&self) -> Option<mpsc::Receiver<ChildRequest>> {
         self.requests.lock().expect("not poisoned").take()
     }
 
@@ -265,7 +340,7 @@ pub async fn start(server_url: String, db: Arc<Mutex<crate::db::Db>>) -> Result<
     let conn = Connection::system().await?;
     conn.request_name("org.screenguard.Agent").await?;
     let (requests, receiver) = mpsc::channel(16);
-    let iface = AgentIface { shared: shared.clone(), db, requests, last_request: Default::default() };
+    let iface = AgentIface { shared: shared.clone(), db, requests, last_request: Default::default(), last_app_request: Default::default() };
     conn.object_server().at("/org/screenguard/Agent", iface).await?;
 
     Ok(Handle { shared, _conn: conn, requests: std::sync::Mutex::new(Some(receiver)) })
@@ -283,7 +358,7 @@ mod tests {
         assert!(refused(1001, 30, None).is_some()); // nobody is managed yet
         db.apply_config_push(&[crate::enforcement::test_config(1001)]).unwrap();
         db.set_agent_mode(crate::db::AgentMode::Offline).unwrap();
-        assert!(refused(1001, 30, None).unwrap().starts_with("offline"));
+        assert_eq!(refused(1001, 30, None), Some(refusal::OFFLINE));
         db.set_agent_mode(crate::db::AgentMode::Online).unwrap();
         assert_eq!(refused(1001, 30, None), None);
         assert!(refused(1001, 0, None).is_some());
@@ -297,6 +372,34 @@ mod tests {
         r.status = "declined".into();
         db.set_time_request(1001, day, Some(&r)).unwrap();
         assert_eq!(refused(1001, 30, None), None);
+    }
+
+    #[test]
+    fn an_app_can_be_asked_for_once_a_day_when_it_was_closed() {
+        let db = crate::db::Db::open(Some(":memory:")).unwrap();
+        let day = "2026-12-23";
+        let mut cfg = crate::enforcement::test_config(1001);
+        cfg.app_approval = Some(common::models::AppApprovalConfig { pending: Some(vec![]), ..Default::default() });
+        db.apply_config_push(&[cfg]).unwrap();
+        db.set_agent_mode(crate::db::AgentMode::Online).unwrap();
+        assert_eq!(refuse_app_request(&db, 1001, "desktop:steam", day, &[]).unwrap_err(), refusal::NOT_CLOSED);
+        let row = crate::db::ClosedAppRow {
+            app_id: "desktop:steam".into(), name: "Steam".into(), icon: Some("steam".into()), categories: vec!["Game".into()],
+            reason: "new".into(), group_id: None, group_name: None, closed_at: 10, asked_at: None,
+        };
+        db.note_closed_app(1001, day, &row).unwrap();
+        let req = refuse_app_request(&db, 1001, "desktop:steam", day, &[]).unwrap();
+        assert_eq!((req.display_name.as_str(), req.categories.len()), ("Steam", 1));
+        db.set_app_asked(1001, day, "desktop:steam", 20).unwrap();
+        assert_eq!(refuse_app_request(&db, 1001, "desktop:steam", day, &[]).unwrap_err(), refusal::ALREADY_ASKED);
+        // a later close keeps the request
+        db.note_closed_app(1001, day, &crate::db::ClosedAppRow { closed_at: 30, ..row }).unwrap();
+        assert_eq!(db.closed_apps(1001, day).unwrap()[0].asked_at, Some(20));
+        db.set_agent_mode(crate::db::AgentMode::Offline).unwrap();
+        assert_eq!(refuse_app_request(&db, 1001, "desktop:steam", day, &[]).unwrap_err(), refusal::OFFLINE);
+        // the next day starts empty
+        db.note_closed_app(1001, "2026-12-24", &crate::db::ClosedAppRow { app_id: "desktop:x".into(), name: "X".into(), icon: None, categories: vec![], reason: "blocked".into(), group_id: None, group_name: None, closed_at: 40, asked_at: None }).unwrap();
+        assert!(db.closed_apps(1001, day).unwrap().is_empty());
     }
 
     #[test]

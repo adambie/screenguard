@@ -75,7 +75,7 @@ async fn next_exec(rx: &mut Option<tokio::sync::mpsc::Receiver<u32>>) -> Option<
         None => std::future::pending().await,
     }
 }
-async fn next_request(rx: &mut Option<tokio::sync::mpsc::Receiver<common::messages::TimeRequest>>) -> Option<common::messages::TimeRequest> {
+async fn next_request(rx: &mut Option<tokio::sync::mpsc::Receiver<crate::status_dbus::ChildRequest>>) -> Option<crate::status_dbus::ChildRequest> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -165,6 +165,10 @@ pub struct HeartbeatLoop {
     /// their group): the child is told once a parent lets them run. Kept across
     /// reconnects, unlike `requested`.
     awaiting: HashMap<(u32, String), Vec<String>>,
+    /// Of `awaiting`, apps the server already knew (asked for from the Blocked
+    /// group): not decided on until the server has shown them as pending, or
+    /// the old "keep blocked" state would read as the parents' no.
+    unarmed: HashSet<(u32, String)>,
     /// Managed uids as of the last app tick: program starts of others are ignored.
     tracked_uids: HashSet<u32>,
     /// pid → when it was first seen with a window (`WINDOW_SETTLE`).
@@ -217,6 +221,7 @@ impl HeartbeatLoop {
             outstanding_requests: HashMap::new(),
             app_names: HashMap::new(),
             awaiting: HashMap::new(),
+            unarmed: HashSet::new(),
             tracked_uids: HashSet::new(),
             window_seen: HashMap::new(),
             app_notice_tx,
@@ -340,11 +345,12 @@ impl HeartbeatLoop {
                 }
 
                 request = next_request(&mut request_rx) => match request {
-                    Some(request) => {
+                    Some(crate::status_dbus::ChildRequest::Time(request)) => {
                         if let Err(e) = ws_client::send(&self.outbound_tx, common::messages::MSG_TIME_REQUEST, &request).await {
                             tracing::warn!("Sending the request for more time failed: {e}");
                         }
                     }
+                    Some(crate::status_dbus::ChildRequest::App(request)) => self.ask_for_app(request).await,
                     None => request_rx = None,
                 },
 
@@ -460,34 +466,10 @@ impl HeartbeatLoop {
         let selection = crate::app_enforce::select(&result.procs, &self.group_status, &groups, &approval, &result.names, &managed, &settled);
         let targets = selection.targets;
 
-        // ask the parents, once per app per connection (the server ignores repeats);
-        // while offline, queue the request for the reconnect
-        let online = self.db.lock().await.get_agent_mode().ok() == Some(AgentMode::Online);
-        for t in targets.iter().filter(|t| t.reason == Reason::NeedsApproval) {
-            if !self.requested.insert((t.uid, t.key.clone())) {
-                continue;
-            }
-            let shown = result.names.get(&(t.uid, t.app_id.clone()));
-            let req = common::messages::AppRequest {
-                local_uid: t.uid,
-                app_id: t.key.clone(),
-                display_name: t.app_name.clone(),
-                icon: shown.and_then(|s| s.icon.clone()),
-                categories: shown.map(|s| s.categories.clone()).unwrap_or_default(),
-            };
-            if self.outstanding_requests.len() < MAX_OUTSTANDING_REQUESTS {
-                self.outstanding_requests.insert((t.uid, t.key.clone()), req.clone());
-            }
-            if self.awaiting.len() < MAX_OUTSTANDING_REQUESTS {
-                self.awaiting.insert((t.uid, t.key.clone()), req.categories.clone());
-            }
-            if online && let Err(e) = ws_client::send(&self.outbound_tx, common::messages::MSG_APP_REQUEST, &req).await {
-                tracing::warn!("Sending app request failed: {e}");
-                self.requested.remove(&(t.uid, t.key.clone()));
-            }
-        }
-
+        // nothing goes to the parents here: a start by mistake must not ask them.
+        // The close is noted, and the child asks from the window (`ask_for_app`).
         let notices = self.closer.enforce(Instant::now(), &targets, &crate::app_enforce::ProcSignals);
+        self.note_closed(&notices, &targets, result).await;
         for n in notices {
             let lang = users.iter().find(|u| u.uid == n.uid).map_or("en", |u| u.language.as_str());
             let (title, body) = match n.reason {
@@ -526,6 +508,56 @@ impl HeartbeatLoop {
         selection.waiting_for_window
     }
 
+    /// Keeps today's closes for the window, where the child can ask about them.
+    async fn note_closed(&self, notices: &[crate::app_enforce::Notice], targets: &[crate::app_enforce::Target], result: &crate::app_usage::TickResult) {
+        if notices.is_empty() {
+            return;
+        }
+        let today = Local::now().date_naive().to_string();
+        let now = chrono::Utc::now().timestamp();
+        let db = self.db.lock().await;
+        for n in notices {
+            let Some(reason) = crate::closed_apps::reason_kept(n.reason) else { continue };
+            let shown = result.names.get(&(n.uid, n.app_id.clone()));
+            let group_id = (reason == "limit").then(|| targets.iter().find(|t| t.uid == n.uid && t.app_id == n.app_id).map(|t| t.key.clone())).flatten();
+            let row = crate::db::ClosedAppRow {
+                app_id: n.app_id.to_string(),
+                name: n.app_name.clone(),
+                icon: shown.and_then(|s| s.icon.clone()),
+                categories: shown.map(|s| s.categories.clone()).unwrap_or_default(),
+                reason: reason.into(),
+                group_id,
+                group_name: (reason == "limit").then(|| n.group_name.clone()),
+                closed_at: now,
+                asked_at: None,
+            };
+            if let Err(e) = db.note_closed_app(n.uid, &today, &row) {
+                tracing::warn!("Noting a closed app failed: {e}");
+            }
+        }
+    }
+
+    /// The child pressed "Ask" for an app in the window: send it, and keep it
+    /// for re-sending until the parents decide.
+    async fn ask_for_app(&mut self, req: common::messages::AppRequest) {
+        let key = (req.local_uid, req.app_id.clone());
+        let approval = self.db.lock().await.get_cached_app_approval(req.local_uid).ok().flatten();
+        let known = approval.as_ref().is_some_and(|a| a.approved.contains(&req.app_id) && a.pending.is_some());
+        if self.outstanding_requests.len() < MAX_OUTSTANDING_REQUESTS {
+            self.outstanding_requests.insert(key.clone(), req.clone());
+        }
+        if self.awaiting.len() < MAX_OUTSTANDING_REQUESTS {
+            self.awaiting.insert(key.clone(), req.categories.clone());
+            if known {
+                self.unarmed.insert(key.clone());
+            }
+        }
+        self.requested.insert(key);
+        if let Err(e) = ws_client::send(&self.outbound_tx, common::messages::MSG_APP_REQUEST, &req).await {
+            tracing::warn!("Sending app request failed: {e}");
+        }
+    }
+
     /// Tells the child about a parent's decision on an app it asked for — only
     /// once the app may really run (see `app_enforce::decided`).
     fn announce_decisions(&mut self, users: &[TrackedUser]) {
@@ -535,7 +567,15 @@ impl HeartbeatLoop {
         }
         let approval: HashMap<u32, Option<common::models::AppApprovalConfig>> = users.iter().map(|u| (u.uid, u.approval.clone())).collect();
         let groups: HashMap<u32, Vec<common::models::AppGroupConfig>> = users.iter().map(|u| (u.uid, u.groups.clone())).collect();
-        for ((uid, app), decision) in crate::app_enforce::decided(&self.awaiting, &approval, &groups, &self.group_status) {
+        // a known app counts once the server shows it waiting (or can't say)
+        self.unarmed.retain(|(uid, app)| match approval.get(uid) {
+            Some(Some(a)) => a.pending.as_ref().is_some_and(|p| !p.contains(app)),
+            Some(None) => false,
+            None => true,
+        });
+        let armed: HashMap<(u32, String), Vec<String>> =
+            self.awaiting.iter().filter(|(k, _)| !self.unarmed.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        for ((uid, app), decision) in crate::app_enforce::decided(&armed, &approval, &groups, &self.group_status) {
             self.awaiting.remove(&(uid, app.clone()));
             let lang = users.iter().find(|u| u.uid == uid).map_or("en", |u| u.language.as_str());
             let name = self.app_names.get(&(uid, app.clone())).cloned().unwrap_or_else(|| app.split_once(':').map_or(app.as_str(), |(_, n)| n).to_string());

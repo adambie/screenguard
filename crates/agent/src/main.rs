@@ -19,6 +19,7 @@ mod session_kill;
 mod status_dbus;
 mod tray_start;
 mod usage_history;
+mod closed_apps;
 mod users;
 mod web_filter;
 mod ws_client;
