@@ -372,7 +372,7 @@ async fn handle_agent_message(
             let req: AppRequest = envelope.parse_payload()?;
             // a new app: into the child's Blocked group, with a notice on the dashboard
             if let Some(profile) = crate::app_usage::app_request(&state.db, agent_id, &req).await? {
-                tracing::info!("Agent {agent_id}: new app '{}' ({}) blocked", req.display_name, req.app_id);
+                tracing::info!("Agent {agent_id}: the child asks to allow '{}' ({}), kept in Blocked until a parent decides", req.display_name, req.app_id);
                 crate::api::profiles::bump_and_propagate(state, profile).await?;
             }
         }

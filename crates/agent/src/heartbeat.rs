@@ -429,7 +429,7 @@ impl HeartbeatLoop {
         for ((uid, app), shown) in &result.names {
             self.app_names.insert((*uid, app.to_string()), shown.name.clone());
         }
-        self.announce_decisions(&users);
+        self.announce_decisions(&users).await;
         // enforcement runs even when nothing was counted (screen locked, idle)
         self.close_apps_over_limit(&users, &result).await;
     }
@@ -530,6 +530,7 @@ impl HeartbeatLoop {
                 group_name: (reason == "limit").then(|| n.group_name.clone()),
                 closed_at: now,
                 asked_at: None,
+                answer: None,
             };
             if let Err(e) = db.note_closed_app(n.uid, &today, &row) {
                 tracing::warn!("Noting a closed app failed: {e}");
@@ -560,7 +561,7 @@ impl HeartbeatLoop {
 
     /// Tells the child about a parent's decision on an app it asked for — only
     /// once the app may really run (see `app_enforce::decided`).
-    fn announce_decisions(&mut self, users: &[TrackedUser]) {
+    async fn announce_decisions(&mut self, users: &[TrackedUser]) {
         use crate::app_enforce::Decision;
         if self.awaiting.is_empty() {
             return;
@@ -581,7 +582,14 @@ impl HeartbeatLoop {
             let name = self.app_names.get(&(uid, app.clone())).cloned().unwrap_or_else(|| app.split_once(':').map_or(app.as_str(), |(_, n)| n).to_string());
             let (title, body) = match decision {
                 Decision::Allowed => (crate::i18n::notif_app_approved_title(lang).to_string(), crate::i18n::notif_app_approved_body(lang, &name)),
-                Decision::Denied => (crate::i18n::notif_app_denied_title(lang).to_string(), crate::i18n::notif_app_denied_body(lang, &name)),
+                Decision::Denied => {
+                    // the window says so instead of "waiting"
+                    let today = Local::now().date_naive().to_string();
+                    if let Err(e) = self.db.lock().await.set_app_answer(uid, &today, &app, "no") {
+                        tracing::warn!("Noting the parents' answer failed: {e}");
+                    }
+                    (crate::i18n::notif_app_denied_title(lang).to_string(), crate::i18n::notif_app_denied_body(lang, &name))
+                }
                 Decision::Dropped => continue,
             };
             tracing::info!("uid={uid}: parent decided on {app}: {decision:?}");

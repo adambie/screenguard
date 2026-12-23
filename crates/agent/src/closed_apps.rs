@@ -43,6 +43,7 @@ pub fn views(rows: &[ClosedAppRow], groups: &[AppGroupConfig], approval: Option<
             continue; // it may open now
         };
         let limit = (reason == "limit").then_some(exhausted).flatten();
+        let waiting = approval.and_then(|a| a.pending.as_ref()).is_some_and(|p| p.contains(&r.app_id));
         out.push(ClosedApp {
             id: r.app_id.clone(),
             name: r.name.clone(),
@@ -51,7 +52,8 @@ pub fn views(rows: &[ClosedAppRow], groups: &[AppGroupConfig], approval: Option<
             group_name: limit.map(|g| g.name.clone()),
             closed_at: r.closed_at,
             asked_at: r.asked_at,
-            waiting: approval.and_then(|a| a.pending.as_ref()).is_some_and(|p| p.contains(&r.app_id)),
+            waiting,
+            declined: !waiting && r.answer.as_deref() == Some("no"),
         });
     }
     out
@@ -75,7 +77,7 @@ mod tests {
     }
 
     fn row(app: &str, reason: &str) -> ClosedAppRow {
-        ClosedAppRow { app_id: app.into(), name: app.into(), icon: None, categories: vec![], reason: reason.into(), group_id: None, group_name: None, closed_at: 5, asked_at: None }
+        ClosedAppRow { app_id: app.into(), name: app.into(), icon: None, categories: vec![], reason: reason.into(), group_id: None, group_name: None, closed_at: 5, asked_at: None, answer: None }
     }
 
     fn view(id: &str, limit: Option<u64>, used: u64) -> GroupUsageView {
@@ -101,6 +103,10 @@ mod tests {
         let approval = AppApprovalConfig { approved: vec!["desktop:steam".into()], denied: vec![], pending: Some(vec!["desktop:steam".into()]) };
         let v = views(&[row("desktop:steam", "new")], &groups, Some(&approval), &[], false);
         assert_eq!((v[0].reason.as_str(), v[0].waiting), ("new", true));
+        // the parents kept it blocked
+        let no = ClosedAppRow { asked_at: Some(9), answer: Some("no".into()), ..row("desktop:steam", "new") };
+        let decided = AppApprovalConfig { pending: Some(vec![]), ..approval };
+        assert!(views(&[no], &groups, Some(&decided), &[], false)[0].declined);
     }
 
     #[test]

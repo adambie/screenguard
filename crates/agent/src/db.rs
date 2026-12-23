@@ -157,9 +157,12 @@ impl Db {
                 group_name TEXT,
                 closed_at  INTEGER NOT NULL,
                 asked_at   INTEGER,
+                answer     TEXT,
                 PRIMARY KEY (local_uid, date, app_id)
             )",
         );
+        // closed_apps from a 0.10.36 pre-release, before the parents' answer was kept
+        let _ = self.conn.execute_batch("ALTER TABLE closed_apps ADD COLUMN answer TEXT");
         // App categories (#27 Phase 2) — on DBs created before the column existed.
         let _ = self.conn.execute_batch(
             "ALTER TABLE app_usage_log ADD COLUMN categories TEXT NOT NULL DEFAULT ''",
@@ -808,6 +811,8 @@ pub struct ClosedAppRow {
     pub group_name: Option<String>,
     pub closed_at: i64,
     pub asked_at: Option<i64>,
+    /// `no` once the parents kept it closed after the child asked.
+    pub answer: Option<String>,
 }
 
 impl Db {
@@ -828,7 +833,7 @@ impl Db {
     /// Today's closed apps, the last closed first.
     pub fn closed_apps(&self, uid: u32, date: &str) -> Result<Vec<ClosedAppRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, name, icon, categories, reason, group_id, group_name, closed_at, asked_at FROM closed_apps
+            "SELECT app_id, name, icon, categories, reason, group_id, group_name, closed_at, asked_at, answer FROM closed_apps
              WHERE local_uid = ?1 AND date = ?2 ORDER BY closed_at DESC, app_id",
         )?;
         let rows = stmt.query_map(params![uid, date], |r| {
@@ -843,6 +848,7 @@ impl Db {
                 group_name: r.get(6)?,
                 closed_at: r.get(7)?,
                 asked_at: r.get(8)?,
+                answer: r.get(9)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -850,8 +856,17 @@ impl Db {
 
     pub fn set_app_asked(&self, uid: u32, date: &str, app_id: &str, at: i64) -> Result<()> {
         self.conn.execute(
-            "UPDATE closed_apps SET asked_at = ?4 WHERE local_uid = ?1 AND date = ?2 AND app_id = ?3",
+            "UPDATE closed_apps SET asked_at = ?4, answer = NULL WHERE local_uid = ?1 AND date = ?2 AND app_id = ?3",
             params![uid, date, app_id, at],
+        )?;
+        Ok(())
+    }
+
+    /// The parents' answer to today's request for an app (`no`).
+    pub fn set_app_answer(&self, uid: u32, date: &str, app_id: &str, answer: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE closed_apps SET answer = ?4 WHERE local_uid = ?1 AND date = ?2 AND app_id = ?3",
+            params![uid, date, app_id, answer],
         )?;
         Ok(())
     }

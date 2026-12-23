@@ -91,6 +91,7 @@ pub enum K {
     AskAllow,
     AskTime,
     WaitingShort,
+    AskedShort,
     ClosedHint,
 }
 
@@ -185,6 +186,7 @@ fn row(k: K) -> [&'static str; 7] {
         YouAsked => ["You asked at {t}", "Prośba wysłana o {t}", "Kérés elküldve: {t}", "Gefragt um {t}", "Lo pediste a las {t}", "Demandé à {t}", "Pediste às {t}"],
         AskAllow => ["Ask to allow", "Poproś o zgodę", "Engedély kérése", "Um Erlaubnis bitten", "Pedir permiso", "Demander", "Pedir licença"],
         AskTime => ["Ask for time", "Poproś o czas", "Idő kérése", "Zeit erbitten", "Pedir tiempo", "Demander du temps", "Pedir tempo"],
+        AskedShort => ["Asked", "Wysłano", "Elküldve", "Gefragt", "Pedido", "Demandé", "Pedido"],
         WaitingShort => ["Waiting", "Czeka", "Vár", "Wartet", "Esperando", "En attente", "À espera"],
         ClosedHint => ["Opening an app by mistake sends nothing. Your parents only hear about an app when you press Ask to allow.", "Otwarcie aplikacji przez przypadek niczego nie wysyła. Rodzice dowiedzą się o aplikacji dopiero, gdy naciśniesz Poproś o zgodę.", "Ha véletlenül nyitsz meg egy alkalmazást, semmi sem megy el. A szüleid csak akkor tudnak róla, ha megnyomod az Engedély kérése gombot.", "Eine App aus Versehen zu öffnen schickt nichts. Deine Eltern erfahren nur davon, wenn du auf Um Erlaubnis bitten drückst.", "Abrir una app sin querer no envía nada. Tus padres solo se enteran cuando pulsas Pedir permiso.", "Ouvrir une appli par erreur n'envoie rien. Tes parents ne le savent que si tu appuies sur Demander.", "Abrir uma app sem querer não envia nada. Os teus pais só sabem quando carregas em Pedir licença."],
     }

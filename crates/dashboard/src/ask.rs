@@ -167,22 +167,29 @@ pub fn closed_rows(u: &ChildUsage, e: Option<&ChildExtra>) -> Vec<ClosedRow> {
     e.closed_apps
         .iter()
         .map(|c: &ClosedApp| {
-            let status = if let Some(at) = c.asked_at {
+            let status = if c.declined {
+                tr(lang, K::DeclinedBody).into()
+            } else if let Some(at) = c.asked_at {
                 fill(lang, K::YouAsked, &[("t", &clock(at))])
+            } else if c.waiting {
+                tr(lang, K::WaitingTitle).into()
             } else {
                 match c.reason.as_str() {
                     "new" => fill(lang, K::NewClosedAt, &[("t", &clock(c.closed_at))]),
                     "limit" => fill(lang, K::GroupTimeUp, &[("g", c.group_name.as_deref().unwrap_or(""))]),
-                    _ if c.waiting => tr(lang, K::WaitingTitle).into(),
                     _ => tr(lang, K::BlockedByParents).into(),
                 }
             };
             let (action, label) = if c.reason == "limit" {
                 (2, tr(lang, K::AskTime))
-            } else if c.asked_at.is_none() && !c.waiting {
+            } else if c.asked_at.is_none() && !c.waiting && !c.declined {
                 (1, tr(lang, K::AskAllow))
-            } else {
+            } else if c.waiting {
                 (0, tr(lang, K::WaitingShort))
+            } else if c.declined {
+                (0, "")
+            } else {
+                (0, tr(lang, K::AskedShort))
             };
             ClosedRow {
                 id: c.id.clone(),
@@ -313,7 +320,7 @@ mod tests {
     #[test]
     fn closed_apps_offer_the_right_ask() {
         let u = usage(720);
-        let app = |id: &str, reason: &str| ClosedApp { id: id.into(), name: id.into(), reason: reason.into(), group_id: None, group_name: None, closed_at: 0, asked_at: None, waiting: false };
+        let app = |id: &str, reason: &str| ClosedApp { id: id.into(), name: id.into(), reason: reason.into(), group_id: None, group_name: None, closed_at: 0, asked_at: None, waiting: false, declined: false };
         let mut e = extra();
         e.closed_apps = vec![
             app("steam", "new"),
@@ -321,15 +328,18 @@ mod tests {
             app("discord", "blocked"),
             ClosedApp { asked_at: Some(0), ..app("tux", "new") },
             ClosedApp { waiting: true, ..app("x", "blocked") },
+            ClosedApp { asked_at: Some(0), declined: true, ..app("y", "blocked") },
+            ClosedApp { asked_at: Some(0), waiting: true, ..app("z", "new") },
         ];
         let rows = closed_rows(&u, Some(&e));
         let got: Vec<(i32, &str)> = rows.iter().map(|r| (r.action, r.action_label.as_str())).collect();
-        assert_eq!(got, [(1, "Ask to allow"), (2, "Ask for time"), (1, "Ask to allow"), (0, "Waiting"), (0, "Waiting")]);
+        assert_eq!(got, [(1, "Ask to allow"), (2, "Ask for time"), (1, "Ask to allow"), (0, "Asked"), (0, "Waiting"), (0, ""), (0, "Waiting")]);
         assert_eq!(rows[1].status, "Games: time is up");
         assert_eq!(rows[2].status, "Blocked by your parents");
         assert_eq!(rows[4].status, "Waiting for your parents"); // asked on another computer, or before
         assert!(rows[3].status.starts_with("You asked at "));
-        assert_eq!(closed_summary(&u, Some(&e)).unwrap().0, "Apps closed today: 5");
+        assert_eq!(rows[5].status, "Your parents said no.");
+        assert_eq!(closed_summary(&u, Some(&e)).unwrap().0, "Apps closed today: 7");
         assert_eq!(refusal_text("pl", "offline"), "Brak połączenia z rodzicami");
         assert_eq!(refusal_text("en", "whatever"), "The request couldn't be sent. Try again later.");
     }
