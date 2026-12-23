@@ -122,6 +122,30 @@ impl Db {
         let _ = self.conn.execute_batch("ALTER TABLE cached_app_groups ADD COLUMN approval TEXT");
         // The day `adjustment_today` in the cached groups belongs to.
         let _ = self.conn.execute_batch("ALTER TABLE cached_app_groups ADD COLUMN date TEXT");
+        // Parent pass, extended hours and requests for more time (#23, #43).
+        let _ = self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cached_extra_windows (
+                local_uid INTEGER NOT NULL,
+                start_ts  INTEGER NOT NULL,
+                end_ts    INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS cached_pass (
+                local_uid         INTEGER PRIMARY KEY,
+                date              TEXT NOT NULL,
+                remaining_seconds INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pass_usage_log (
+                local_uid INTEGER NOT NULL,
+                date      TEXT NOT NULL,
+                seconds   INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (local_uid, date)
+            );
+            CREATE TABLE IF NOT EXISTS cached_time_request (
+                local_uid INTEGER PRIMARY KEY,
+                date      TEXT NOT NULL,
+                request   TEXT NOT NULL
+            )",
+        );
         // App categories (#27 Phase 2) — on DBs created before the column existed.
         let _ = self.conn.execute_batch(
             "ALTER TABLE app_usage_log ADD COLUMN categories TEXT NOT NULL DEFAULT ''",
@@ -285,6 +309,10 @@ impl Db {
             "group_usage_log",
             "cached_app_groups",
             "cached_group_elsewhere",
+            "cached_extra_windows",
+            "cached_pass",
+            "pass_usage_log",
+            "cached_time_request",
             "server_remaining",
             "active_sessions",
             "config_meta",
@@ -423,6 +451,7 @@ impl Db {
 
         tx.execute("DELETE FROM managed_users", [])?;
         tx.execute("DELETE FROM cached_app_groups", [])?;
+        tx.execute("DELETE FROM cached_extra_windows", [])?;
         // Extra time in the push ("adjustments today") is for this day only.
         let today = chrono::Local::now().date_naive().to_string();
 
@@ -495,6 +524,13 @@ impl Db {
                     today,
                 ],
             )?;
+
+            for w in &u.extra_windows {
+                tx.execute(
+                    "INSERT INTO cached_extra_windows (local_uid, start_ts, end_ts) VALUES (?1, ?2, ?3)",
+                    params![u.local_uid, w.start, w.end],
+                )?;
+            }
 
             tx.execute(
                 "DELETE FROM cached_blocked_domains WHERE local_uid = ?1",
@@ -640,6 +676,104 @@ impl Db {
     /// Drops days before `before` (YYYY-MM-DD compares as text).
     pub fn prune_app_usage(&self, before: &str) -> Result<usize> {
         Ok(self.conn.execute("DELETE FROM app_usage_log WHERE date < ?1", params![before])?)
+    }
+}
+
+// ── parent pass, extended hours, requests ─────────────────────────────────────
+
+impl Db {
+    /// Allowed hours a parent added, from the last config push.
+    pub fn get_extra_windows(&self, uid: u32) -> Result<Vec<common::windows::TimeSpan>> {
+        let mut stmt = self.conn.prepare("SELECT start_ts, end_ts FROM cached_extra_windows WHERE local_uid = ?1")?;
+        let rows = stmt
+            .query_map(params![uid], |r| Ok(common::windows::TimeSpan { start: r.get(0)?, end: r.get(1)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// What the server last said is left of a parent pass (`None`: no pass).
+    pub fn set_pass(&self, uid: u32, date: &str, remaining_seconds: Option<u64>) -> Result<()> {
+        match remaining_seconds {
+            Some(left) => self.conn.execute(
+                "INSERT OR REPLACE INTO cached_pass (local_uid, date, remaining_seconds) VALUES (?1, ?2, ?3)",
+                params![uid, date, left],
+            )?,
+            None => self.conn.execute("DELETE FROM cached_pass WHERE local_uid = ?1", params![uid])?,
+        };
+        Ok(())
+    }
+
+    /// Seconds left of a pass on `date`; a pass ends at midnight.
+    pub fn pass_remaining(&self, uid: u32, date: &str) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT remaining_seconds FROM cached_pass WHERE local_uid = ?1 AND date = ?2",
+                params![uid, date],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Books use of the computer against a running pass, so that it doesn't
+    /// count against the day, offline too.
+    pub fn use_pass(&self, uid: u32, date: &str, seconds: u64) -> Result<()> {
+        let take = seconds.min(self.pass_remaining(uid, date)?);
+        if take == 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE cached_pass SET remaining_seconds = remaining_seconds - ?1 WHERE local_uid = ?2",
+            params![take, uid],
+        )?;
+        self.conn.execute(
+            "INSERT INTO pass_usage_log (local_uid, date, seconds) VALUES (?1, ?2, ?3)
+             ON CONFLICT(local_uid, date) DO UPDATE SET seconds = seconds + ?3",
+            params![uid, date, take],
+        )?;
+        Ok(())
+    }
+
+    /// How much of the day's usage passed under a pass.
+    pub fn pass_used(&self, uid: u32, date: &str) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT seconds FROM pass_usage_log WHERE local_uid = ?1 AND date = ?2",
+                params![uid, date],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Usage that counts against the day.
+    pub fn counted_usage_seconds(&self, uid: u32, date: &str) -> Result<u64> {
+        Ok(self.get_usage_seconds(uid, date)?.saturating_sub(self.pass_used(uid, date)?))
+    }
+
+    pub fn set_time_request(&self, uid: u32, date: &str, request: Option<&common::models::TimeRequestState>) -> Result<()> {
+        match request {
+            Some(r) => self.conn.execute(
+                "INSERT OR REPLACE INTO cached_time_request (local_uid, date, request) VALUES (?1, ?2, ?3)",
+                params![uid, date, serde_json::to_string(r)?],
+            )?,
+            None => self.conn.execute("DELETE FROM cached_time_request WHERE local_uid = ?1", params![uid])?,
+        };
+        Ok(())
+    }
+
+    pub fn get_time_request(&self, uid: u32, date: &str) -> Result<Option<common::models::TimeRequestState>> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT request FROM cached_time_request WHERE local_uid = ?1 AND date = ?2",
+                params![uid, date],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
     }
 }
 
@@ -1143,6 +1277,7 @@ mod tests {
             app_groups: Vec::new(),
             app_approval: None,
             parent_lock: None,
+            extra_windows: Vec::new(),
         }
     }
 

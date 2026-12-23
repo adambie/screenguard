@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{Local, NaiveDate, NaiveTime, TimeZone, Timelike};
+use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use common::messages::ConfigPush;
 use common::models::{
     DailyLimit as ModelDailyLimit, EnforceAction, RemainingEntry, Schedule as ModelSchedule,
@@ -8,6 +8,7 @@ use common::models::{
 use uuid::Uuid;
 
 use crate::db::{self, DbPool};
+use crate::extra;
 
 pub async fn calculate_remaining_for_agent(
     pool: &DbPool,
@@ -16,9 +17,19 @@ pub async fn calculate_remaining_for_agent(
     admin_timezone: &str,
     heartbeat_users: &[(u32, u32)], // (local_uid, active_seconds_since_last)
 ) -> Result<Vec<RemainingEntry>> {
-    let today = today_in_timezone(agent_timezone);
-    let today_str = today.to_string();
-    let now_time = current_time_in_timezone(agent_timezone);
+    calculate_at(pool, agent_id, agent_timezone, admin_timezone, heartbeat_users, Utc::now()).await
+}
+
+pub(crate) async fn calculate_at(
+    pool: &DbPool,
+    agent_id: Uuid,
+    agent_timezone: &str,
+    admin_timezone: &str,
+    heartbeat_users: &[(u32, u32)],
+    now: DateTime<Utc>,
+) -> Result<Vec<RemainingEntry>> {
+    let tz: chrono_tz::Tz = agent_timezone.parse().unwrap_or(chrono_tz::UTC);
+    let today_str = now.with_timezone(&tz).date_naive().to_string();
 
     let mut entries = Vec::new();
 
@@ -38,122 +49,59 @@ pub async fn calculate_remaining_for_agent(
                 next_window_starts_at: None,
                 enforce: EnforceAction::Allow,
                 group_usage_elsewhere: Vec::new(),
+                pass_remaining_seconds: None,
+                time_request: None,
             });
             continue;
         };
 
-        // 1. Persist new active seconds.
+        // 1. Persist new active seconds; what a parent pass covers is noted as
+        // such and doesn't count against the day.
         if *active_secs > 0 {
             db::add_usage_seconds(pool, au.id, &today_str, *active_secs as i64).await?;
+            extra::use_pass(pool, profile_id, au.id, &today_str, *active_secs as i64).await?;
         }
 
-        // 2. Sum all usage for this profile today (across all agents).
-        let used_secs = db::get_used_seconds_for_profile_today(pool, profile_id, &today_str).await?;
-        let used_minutes = (used_secs / 60) as i32;
-
-        // 3. Daily limit for today's weekday.
-        let weekday = db::weekday_for_date(&today_str);
-        let limits = db::get_daily_limits(pool, profile_id).await?;
-        let (limit_minutes, limit_today) = limits
-            .iter()
-            .find(|l| l.day_of_week == weekday)
-            .map(|l| (l.allowed_minutes, Some(l.allowed_minutes as u32)))
-            .unwrap_or((1440, None)); // 1440 = full day; no limit configured means unrestricted
-
-        // 4. Adjustments today.
-        let adjustments = db::sum_adjustments_for_date(pool, profile_id, &today_str).await?;
-
-        // 5. Remaining from limit.
-        let mut remaining = (limit_minutes + adjustments - used_minutes).max(0);
+        // 2. The child's day: limit, extra time, allowed hours, lock and pass.
+        let day = extra::Day::load(pool, profile_id, tz, admin_timezone, now).await?;
+        let (normal_remaining, locked) = day.normal();
 
         // Group time on the profile's other computers (the agent adds its own).
         let group_usage_elsewhere = crate::app_usage::group_usage_elsewhere(pool, profile_id, agent_id, &today_str).await?;
 
-        // 5b. A parent's lock (#28) wins over everything else: lock, but leave the
-        // time untouched — remaining is reported as it is, nothing is deducted.
-        if db::active_parent_lock(pool, profile_id, chrono::Utc::now().timestamp()).await?.is_some() {
-            entries.push(RemainingEntry {
-                local_uid: *local_uid,
-                remaining_minutes: remaining,
-                limit_today_minutes: limit_today,
-                used_today_minutes: used_minutes as u32,
-                adjustments_today_minutes: adjustments,
-                current_window_ends_at: None,
-                next_window_starts_at: None,
-                enforce: EnforceAction::Lock,
-                group_usage_elsewhere,
-            });
-            continue;
-        }
+        // 3. A running pass lifts everything; what is left is the pass plus
+        // whatever the normal rules allow after it.
+        let pass = day.pass_remaining_seconds;
+        let remaining = if pass > 0 {
+            let after = if locked { 0 } else { normal_remaining };
+            (((pass + 59) / 60) as i32 + after).min(1440)
+        } else {
+            normal_remaining
+        };
 
-        // 6. Schedule window check (times converted from admin_tz to agent_tz).
-        let schedules = db::get_schedules(pool, profile_id).await?;
-        let converted_schedules: Vec<crate::db::Schedule> = schedules
-            .iter()
-            .map(|s| crate::db::Schedule {
-                id: s.id,
-                profile_id: s.profile_id,
-                day_of_week: s.day_of_week,
-                start_time: {
-                    let t = db::parse_time(&s.start_time)
-                        .unwrap_or(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-                    let converted = schedule_time_in_agent_tz(t, admin_timezone, agent_timezone);
-                    format!("{:02}:{:02}", converted.hour(), converted.minute())
-                },
-                end_time: {
-                    let t = db::parse_time(&s.end_time)
-                        .unwrap_or(NaiveTime::from_hms_opt(23, 59, 0).unwrap());
-                    let converted = schedule_time_in_agent_tz(t, admin_timezone, agent_timezone);
-                    format!("{:02}:{:02}", converted.hour(), converted.minute())
-                },
-            })
-            .collect();
-        let (window_ends_at, next_window) =
-            check_schedule_windows(&converted_schedules, weekday, now_time);
-
-        // Outside all windows — lock regardless of time remaining.
-        if window_ends_at.is_none() && !converted_schedules.is_empty() {
-            entries.push(RemainingEntry {
-                local_uid: *local_uid,
-                remaining_minutes: 0,
-                limit_today_minutes: limit_today,
-                used_today_minutes: used_minutes as u32,
-                adjustments_today_minutes: adjustments,
-                current_window_ends_at: None,
-                next_window_starts_at: next_window,
-                enforce: EnforceAction::Lock,
-                group_usage_elsewhere,
-            });
-            continue;
-        }
-
-        // Cap remaining by time until window ends.
-        if let Some(end) = window_ends_at {
-            let secs_to_end = (end - now_time).num_seconds().max(0);
-            let mins_to_end = (secs_to_end / 60) as i32;
-            remaining = remaining.min(mins_to_end);
-        }
-
-        // 7. Determine enforce action.
-        let enforcement = db::get_enforcement_settings(pool, profile_id).await?;
-        let enforce = if remaining <= 0 {
+        let enforce = if pass <= 0 && locked {
             EnforceAction::Lock
-        } else if enforcement.warning_thresholds.iter().any(|&t| remaining <= t) {
+        } else if db::get_enforcement_settings(pool, profile_id).await?.warning_thresholds.iter().any(|&t| remaining <= t) {
             EnforceAction::Warn
         } else {
             EnforceAction::Allow
         };
 
+        // A parent's lock and a pass have no window to speak of.
+        let hours_apply = pass <= 0 && day.parent_lock.is_none();
+
         entries.push(RemainingEntry {
             local_uid: *local_uid,
             remaining_minutes: remaining,
-            limit_today_minutes: limit_today,
-            used_today_minutes: used_minutes as u32,
-            adjustments_today_minutes: adjustments,
-            current_window_ends_at: window_ends_at,
-            next_window_starts_at: next_window,
+            limit_today_minutes: day.limit_minutes.map(|l| l as u32),
+            used_today_minutes: day.used_minutes as u32,
+            adjustments_today_minutes: day.adjustments_minutes,
+            current_window_ends_at: hours_apply.then(|| day.open_until().map(|t| day.time_of(t))).flatten(),
+            next_window_starts_at: hours_apply.then(|| day.next_start().map(|t| day.time_of(t))).flatten(),
             enforce,
             group_usage_elsewhere,
+            pass_remaining_seconds: (pass > 0).then_some(pass as u64),
+            time_request: extra::request_state(pool, profile_id, &today_str).await?,
         });
     }
 
@@ -163,6 +111,12 @@ pub async fn calculate_remaining_for_agent(
 pub async fn build_config_push(pool: &DbPool, agent_id: Uuid, config_version: i64) -> Result<ConfigPush> {
     let agent_users = db::list_agent_users(pool, agent_id).await?;
     let mut user_configs = Vec::new();
+    // "today" is the day on the child's computer, not the server's
+    let tz: chrono_tz::Tz = match db::get_agent_by_id(pool, agent_id).await? {
+        Some(a) => a.timezone.parse().unwrap_or(chrono_tz::UTC),
+        None => chrono_tz::UTC,
+    };
+    let admin_tz = db::get_timezone(pool).await?;
 
     for au in &agent_users {
         if au.status != "managed" {
@@ -192,7 +146,8 @@ pub async fn build_config_push(pool: &DbPool, agent_id: Uuid, config_version: i6
             .collect();
 
         let enforcement = db::get_enforcement_settings(pool, profile_id).await?;
-        let today = Local::now().date_naive().to_string();
+        let day = extra::Day::load(pool, profile_id, tz, &admin_tz, Utc::now()).await?;
+        let today = day.date.clone();
         let today_adj = db::sum_adjustments_for_date(pool, profile_id, &today).await?;
         let adjustment_message =
             db::latest_adjustment_reason_for_date(pool, profile_id, &today).await?;
@@ -242,6 +197,7 @@ pub async fn build_config_push(pool: &DbPool, agent_id: Uuid, config_version: i6
             app_groups,
             app_approval: crate::app_approvals::config(pool, profile_id).await?,
             parent_lock: db::active_parent_lock(pool, profile_id, chrono::Utc::now().timestamp()).await?,
+            extra_windows: day.extensions.iter().map(|(_, s)| *s).filter(|s| s.end > day.now).collect(),
         });
     }
 
@@ -263,7 +219,7 @@ pub fn next_midnight_ts(tz: &str) -> i64 {
         .unwrap_or(now.timestamp() + 86_400)
 }
 
-fn schedule_time_in_agent_tz(naive: NaiveTime, admin_tz: &str, agent_tz: &str) -> NaiveTime {
+pub(crate) fn schedule_time_in_agent_tz(naive: NaiveTime, admin_tz: &str, agent_tz: &str) -> NaiveTime {
     if admin_tz == agent_tz {
         return naive;
     }
@@ -275,44 +231,4 @@ fn schedule_time_in_agent_tz(naive: NaiveTime, admin_tz: &str, agent_tz: &str) -
         Some(dt) => dt.with_timezone(&b_tz).time(),
         None => naive, // ambiguous time (DST gap) — use as-is
     }
-}
-
-fn today_in_timezone(tz: &str) -> NaiveDate {
-    let tz: chrono_tz::Tz = tz.parse().unwrap_or(chrono_tz::UTC);
-    chrono::Utc::now().with_timezone(&tz).date_naive()
-}
-
-fn current_time_in_timezone(tz: &str) -> NaiveTime {
-    let tz: chrono_tz::Tz = tz.parse().unwrap_or(chrono_tz::UTC);
-    chrono::Utc::now().with_timezone(&tz).time()
-}
-
-fn check_schedule_windows(
-    schedules: &[crate::db::Schedule],
-    weekday: u8,
-    now: NaiveTime,
-) -> (Option<NaiveTime>, Option<NaiveTime>) {
-    let active_end = schedules
-        .iter()
-        .filter(|s| s.day_of_week == weekday)
-        .filter_map(|s| {
-            let start = db::parse_time(&s.start_time)?;
-            let end = db::parse_time(&s.end_time)?;
-            if now >= start && now < end { Some(end) } else { None }
-        })
-        .min();
-
-    let next_start = schedules
-        .iter()
-        .filter_map(|s| {
-            let start = db::parse_time(&s.start_time)?;
-            if s.day_of_week == weekday && start > now {
-                Some(start)
-            } else {
-                None
-            }
-        })
-        .min();
-
-    (active_end, next_start)
 }

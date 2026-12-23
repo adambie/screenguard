@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub type DbPool = sqlx::AnyPool;
 
-const CURRENT_VERSION: i32 = 20;
+const CURRENT_VERSION: i32 = 21;
 
 // ── open / schema ─────────────────────────────────────────────────────────────
 
@@ -150,7 +150,8 @@ async fn create_tables(pool: &DbPool) -> Result<()> {
             last_seen_at         INTEGER,
             created_at           INTEGER NOT NULL,
             web_filter_available INTEGER,
-            app_usage_available  INTEGER
+            app_usage_available  INTEGER,
+            capabilities         TEXT
         )",
         "CREATE TABLE IF NOT EXISTS user_profiles (
             id              TEXT NOT NULL PRIMARY KEY,
@@ -243,11 +244,50 @@ async fn create_tables(pool: &DbPool) -> Result<()> {
         .chain(std::iter::once(&PARENT_LOCK_DDL))
         .chain(std::iter::once(&SETTINGS_DDL))
         .chain(std::iter::once(&UPDATE_ATTEMPTS_DDL))
+        .chain(EXTRA_TIME_DDL.iter())
     {
         sqlx::query(stmt).execute(pool).await?;
     }
     Ok(())
 }
+
+/// Parent passes, extended allowed hours and children's requests for more time
+/// (#23, #43). Created by `create_tables` and by migration v21. Seconds are
+/// INTEGER so sums stay integers on Postgres; unix timestamps are BIGINT.
+const EXTRA_TIME_DDL: [&str; 4] = [
+    // one per profile; only counts on `date` (the child's day)
+    "CREATE TABLE IF NOT EXISTS parent_passes (
+        profile_id      TEXT NOT NULL PRIMARY KEY REFERENCES user_profiles(id) ON DELETE CASCADE,
+        date            TEXT NOT NULL,
+        granted_seconds INTEGER NOT NULL,
+        used_seconds    INTEGER NOT NULL DEFAULT 0
+    )",
+    // the part of `daily_usage` that passed under a pass
+    "CREATE TABLE IF NOT EXISTS pass_usage (
+        agent_user_id TEXT NOT NULL REFERENCES agent_users(id) ON DELETE CASCADE,
+        date          TEXT NOT NULL,
+        seconds       INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (agent_user_id, date)
+    )",
+    "CREATE TABLE IF NOT EXISTS window_extensions (
+        id         TEXT NOT NULL PRIMARY KEY,
+        profile_id TEXT NOT NULL REFERENCES user_profiles(id) ON DELETE CASCADE,
+        start_ts   BIGINT NOT NULL,
+        end_ts     BIGINT NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS time_requests (
+        id              TEXT NOT NULL PRIMARY KEY,
+        profile_id      TEXT NOT NULL REFERENCES user_profiles(id) ON DELETE CASCADE,
+        date            TEXT NOT NULL,
+        group_id        TEXT,
+        minutes         INTEGER NOT NULL,
+        status          TEXT NOT NULL CHECK (status IN ('pending','approved','declined')),
+        answer          TEXT,
+        granted_minutes INTEGER,
+        created_at      BIGINT NOT NULL,
+        decided_at      BIGINT
+    )",
+];
 
 /// Settings of the whole installation (on the cloud: of one family), one row per
 /// setting. Created by `create_tables` on fresh installs and by migration v20 on
@@ -407,6 +447,7 @@ async fn run_migrations(pool: &DbPool, is_sqlite: bool) -> Result<()> {
     if v < 18 { apply_v18(pool).await?; v = 18; set_schema_version(pool, v).await?; }
     if v < 19 { apply_v19(pool).await?; v = 19; set_schema_version(pool, v).await?; }
     if v < 20 { apply_v20(pool).await?; v = 20; set_schema_version(pool, v).await?; }
+    if v < 21 { apply_v21(pool).await?; v = 21; set_schema_version(pool, v).await?; }
 
     Ok(())
 }
@@ -756,6 +797,26 @@ pub(crate) async fn apply_v20(pool: &DbPool) -> Result<()> {
     Ok(())
 }
 
+// Migration 21 (#23, #43): tables for passes, extended hours and requests, and
+// the features each agent says it has.
+pub(crate) async fn apply_v21(pool: &DbPool) -> Result<()> {
+    // Probed outside the transaction: on Postgres a failed statement aborts it.
+    let has_column = sqlx::query("SELECT capabilities FROM agents LIMIT 0")
+        .execute(pool)
+        .await
+        .is_ok();
+    let mut tx = pool.begin().await?;
+    for stmt in EXTRA_TIME_DDL {
+        sqlx::query(stmt).execute(&mut *tx).await?;
+    }
+    if !has_column {
+        sqlx::query("ALTER TABLE agents ADD COLUMN capabilities TEXT").execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    tracing::info!("DB migration v21 applied (parent passes, extended hours, time requests, agent features)");
+    Ok(())
+}
+
 // ── models ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -782,6 +843,9 @@ pub struct Agent {
     pub created_at: i64,
     pub web_filter_available: Option<bool>,
     pub app_usage_available: Option<bool>,
+    /// Features the agent announced when it last connected.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1118,7 +1182,7 @@ pub async fn get_agent_by_id(pool: &DbPool, id: Uuid) -> Result<Option<Agent>> {
     let row = sqlx::query(
         "SELECT id,machine_id,display_name,hostname,timezone,status,auth_token_hash,
                 agent_version,paired_at,last_seen_at,created_at,web_filter_available,
-                app_usage_available
+                app_usage_available,capabilities
          FROM agents WHERE id=$1",
     )
     .bind(id.to_string())
@@ -1131,7 +1195,7 @@ pub async fn get_agent_by_machine_id(pool: &DbPool, machine_id: &str) -> Result<
     let row = sqlx::query(
         "SELECT id,machine_id,display_name,hostname,timezone,status,auth_token_hash,
                 agent_version,paired_at,last_seen_at,created_at,web_filter_available,
-                app_usage_available
+                app_usage_available,capabilities
          FROM agents WHERE machine_id=$1",
     )
     .bind(machine_id)
@@ -1144,7 +1208,7 @@ pub async fn list_agents(pool: &DbPool) -> Result<Vec<Agent>> {
     let rows = sqlx::query(
         "SELECT id,machine_id,display_name,hostname,timezone,status,auth_token_hash,
                 agent_version,paired_at,last_seen_at,created_at,web_filter_available,
-                app_usage_available
+                app_usage_available,capabilities
          FROM agents ORDER BY created_at DESC",
     )
     .fetch_all(pool)
@@ -1312,6 +1376,15 @@ pub async fn update_agent_web_filter(pool: &DbPool, id: Uuid, available: bool) -
     Ok(())
 }
 
+pub async fn update_agent_capabilities(pool: &DbPool, id: Uuid, capabilities: &[String]) -> Result<()> {
+    sqlx::query("UPDATE agents SET capabilities=$1 WHERE id=$2")
+        .bind(capabilities.join(","))
+        .bind(id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 fn row_to_agent(r: sqlx::any::AnyRow) -> Agent {
     let wf: Option<i32> = r.get("web_filter_available");
     let au: Option<i32> = r.get("app_usage_available");
@@ -1329,6 +1402,10 @@ fn row_to_agent(r: sqlx::any::AnyRow) -> Agent {
         created_at: r.get("created_at"),
         web_filter_available: wf.map(|v| v != 0),
         app_usage_available: au.map(|v| v != 0),
+        capabilities: r
+            .get::<Option<String>, _>("capabilities")
+            .map(|c| c.split(',').filter(|c| !c.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -1969,9 +2046,11 @@ pub async fn get_used_seconds_for_profile_today(
     date: &str,
 ) -> Result<i64> {
     let sum: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(du.used_seconds),0)
+        "SELECT COALESCE(SUM(CASE WHEN du.used_seconds > COALESCE(pu.seconds,0)
+                                  THEN du.used_seconds - COALESCE(pu.seconds,0) ELSE 0 END),0)
          FROM daily_usage du
          JOIN agent_users au ON au.id=du.agent_user_id
+         LEFT JOIN pass_usage pu ON pu.agent_user_id=du.agent_user_id AND pu.date=du.date
          WHERE au.profile_id=$1 AND du.date=$2",
     )
     .bind(profile_id.to_string())
@@ -1988,9 +2067,12 @@ pub async fn get_usage_by_agent_for_profile(
     to: &str,
 ) -> Result<Vec<(Uuid, String, String, i64)>> {
     let rows = sqlx::query(
-        "SELECT au.agent_id, au.id, du.date, du.used_seconds
+        "SELECT au.agent_id, au.id, du.date,
+                CASE WHEN du.used_seconds > COALESCE(pu.seconds,0)
+                     THEN du.used_seconds - COALESCE(pu.seconds,0) ELSE 0 END AS used_seconds
          FROM daily_usage du
          JOIN agent_users au ON au.id=du.agent_user_id
+         LEFT JOIN pass_usage pu ON pu.agent_user_id=du.agent_user_id AND pu.date=du.date
          WHERE au.profile_id=$1 AND du.date>=$2 AND du.date<=$3
          ORDER BY du.date DESC",
     )
@@ -2019,9 +2101,11 @@ pub async fn get_daily_usage_for_profile(
     to: &str,
 ) -> Result<Vec<(String, i64)>> {
     let rows = sqlx::query(
-        "SELECT du.date, COALESCE(SUM(du.used_seconds),0) as total
+        "SELECT du.date, COALESCE(SUM(CASE WHEN du.used_seconds > COALESCE(pu.seconds,0)
+                                  THEN du.used_seconds - COALESCE(pu.seconds,0) ELSE 0 END),0) as total
          FROM daily_usage du
          JOIN agent_users au ON au.id=du.agent_user_id
+         LEFT JOIN pass_usage pu ON pu.agent_user_id=du.agent_user_id AND pu.date=du.date
          WHERE au.profile_id=$1 AND du.date>=$2 AND du.date<=$3
          GROUP BY du.date ORDER BY du.date DESC",
     )
@@ -2719,7 +2803,7 @@ mod tests {
 
         assert_eq!(get_timezone(&pool).await.unwrap(), "Europe/Warsaw");
         assert!(!has_admin_timezone_column(&pool).await);
-        assert_eq!(get_schema_version(&pool, true).await.unwrap(), 20);
+        assert_eq!(get_schema_version(&pool, true).await.unwrap(), CURRENT_VERSION);
         // and auto-update can record its attempts
         let agent = upsert_agent_pending(&pool, "m1", "h", "UTC", "0.10.30").await.unwrap().id;
         let attempt = UpdateAttempt { release: "0.10.31".into(), agent_version: "0.10.30".into(), attempted_at: 1 };
@@ -2740,7 +2824,7 @@ mod tests {
         set_schema_version(&pool, 19).await.unwrap();
         run_migrations(&pool, true).await.unwrap();
         assert_eq!(get_timezone(&pool).await.unwrap(), "Europe/Warsaw");
-        assert_eq!(get_schema_version(&pool, true).await.unwrap(), 20);
+        assert_eq!(get_schema_version(&pool, true).await.unwrap(), CURRENT_VERSION);
     }
 
     #[tokio::test]
@@ -2800,7 +2884,7 @@ mod tests {
         let pool = open(&cfg).await.unwrap();
         let found = backups();
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].to_string_lossy().contains(".before-v20-"));
+        assert!(found[0].to_string_lossy().contains(&format!(".before-v{CURRENT_VERSION}-")));
         assert_eq!(std::fs::metadata(&found[0]).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(get_timezone(&pool).await.unwrap(), "Europe/Warsaw");
         pool.close().await;
@@ -2924,6 +3008,28 @@ mod tests {
         assert_eq!(a.status, "paired");
         assert_eq!(a.auth_token_hash.as_deref(), Some("h"));
         assert_eq!(verify_agent_token(&pool, id, Some("agents-real")).await.unwrap(), TokenCheck::Adopted);
+    }
+
+    #[tokio::test]
+    async fn migration_v21_adds_extra_time_tables_and_keeps_pairings() {
+        let pool = test_pool().await;
+        let id = paired_agent(&pool, "h", true).await;
+        // back to the v20 shape
+        for stmt in ["DROP TABLE parent_passes", "DROP TABLE pass_usage", "DROP TABLE window_extensions", "DROP TABLE time_requests", "ALTER TABLE agents DROP COLUMN capabilities"] {
+            sqlx::query(stmt).execute(&pool).await.unwrap();
+        }
+        set_schema_version(&pool, 20).await.unwrap();
+        run_migrations(&pool, true).await.unwrap();
+        // and it can run again if the process stopped before the version was stamped
+        apply_v21(&pool).await.unwrap();
+
+        for table in ["parent_passes", "pass_usage", "window_extensions", "time_requests"] {
+            sqlx::query(&format!("SELECT * FROM {table}")).fetch_all(&pool).await.unwrap();
+        }
+        let a = get_agent_by_id(&pool, id).await.unwrap().unwrap();
+        assert_eq!((a.status.as_str(), a.capabilities.len()), ("paired", 0));
+        update_agent_capabilities(&pool, id, &["pass".into(), "time_request".into()]).await.unwrap();
+        assert_eq!(get_agent_by_id(&pool, id).await.unwrap().unwrap().capabilities, ["pass", "time_request"]);
     }
 
     #[tokio::test]

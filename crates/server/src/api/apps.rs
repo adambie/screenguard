@@ -210,6 +210,8 @@ pub struct AdjustmentBody {
     pub minutes: i32,
     /// YYYY-MM-DD, default today (server's local date).
     pub date: Option<String>,
+    /// Move today's allowed hours so added time can be used (default yes).
+    pub extend_window: Option<bool>,
 }
 
 /// `POST /profiles/{id}/app-group-adjustments` — extra time for a group today.
@@ -218,12 +220,21 @@ pub async fn add_group_adjustment(State(state): State<Arc<AppState>>, Path(id): 
     group_of_profile(&state, id, &body.group_id).await?;
     not_blocked_group(&state, id, &body.group_id).await?;
     let date = match body.date {
-        Some(d) => d.parse::<chrono::NaiveDate>().map_err(|_| bad("date must be YYYY-MM-DD"))?.to_string(),
-        None => chrono::Local::now().date_naive().to_string(),
+        Some(d) => Some(d.parse::<chrono::NaiveDate>().map_err(|_| bad("date must be YYYY-MM-DD"))?.to_string()),
+        None => None, // the child's today
     };
-    app_groups::add_adjustment(&state.db, &id.to_string(), &body.group_id, &date, body.minutes).await.map_err(bad)?;
+    if body.minutes == 0 || !(-1440..=1440).contains(&body.minutes) {
+        return Err(bad("adjustment must be between -1440 and 1440 minutes, not 0"));
+    }
+    // group time adds to the day as well (#23)
+    let granted = crate::extra::add_group_time(
+        &state.db, id, &body.group_id, date.as_deref(), body.minutes,
+        body.extend_window.unwrap_or(true), chrono::Utc::now(),
+    )
+    .await
+    .map_err(internal)?;
     let version = bump_and_propagate(&state, id).await.map_err(internal)?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "message": "Adjustment added", "config_version": version }))))
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "message": "Adjustment added", "config_version": version, "window_ends_at": granted.window_ends_at }))))
 }
 
 /// `GET /profiles/{id}/app-approvals` — the mode and every request/decision.

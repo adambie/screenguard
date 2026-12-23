@@ -63,6 +63,19 @@ pub struct AppUsageView {
     pub group_id: Option<String>,
 }
 
+/// A parent pass and the child's request for more time, sent as JSON over the
+/// agent's `Extra` D-Bus method. Kept apart from `ChildUsage`; the same rule
+/// applies: every field added later must be `#[serde(default)]`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChildExtra {
+    /// Time left of a parent pass; `None` = no pass.
+    #[serde(default)]
+    pub pass_remaining_seconds: Option<u64>,
+    /// Today's latest request and the parent's answer.
+    #[serde(default)]
+    pub request: Option<crate::models::TimeRequestState>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

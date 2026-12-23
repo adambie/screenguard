@@ -13,6 +13,8 @@ pub const MSG_PAIRING_REQUEST: &str = "pairing_request";
 pub const MSG_APP_USAGE_SYNC: &str = "app_usage_sync";
 /// A child started an app that needs a parent's approval.
 pub const MSG_APP_REQUEST: &str = "app_request";
+/// A child asks a parent for more time. Older servers ignore it.
+pub const MSG_TIME_REQUEST: &str = "time_request";
 
 pub const MSG_CONFIG_PUSH: &str = "config_push";
 pub const MSG_REMAINING_UPDATE: &str = "remaining_update";
@@ -128,6 +130,15 @@ pub struct PairingRequest {
     /// **Experimental.**
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_account: Option<String>,
+}
+
+/// `minutes` more on the computer, or of one app group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimeRequest {
+    pub local_uid: u32,
+    pub minutes: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 // ── Server → Agent ────────────────────────────────────────────────────────────

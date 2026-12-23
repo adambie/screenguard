@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::api::auth::{internal, not_found};
 use crate::db;
 use crate::remaining;
+use crate::extra;
 use crate::state::{AppState, DEFAULT_TENANT};
 
 // ── profiles ──────────────────────────────────────────────────────────────────
@@ -95,6 +96,8 @@ pub async fn lock_profile(
                 Json(serde_json::json!({ "error": "mode must be today or until_unlocked" }))));
         }
     };
+    // pressing Lock ends a running pass
+    extra::end_pass(&state.db, id, chrono::Utc::now()).await.map_err(internal)?;
     db::set_parent_lock(&state.db, id, until).await.map_err(internal)?;
     bump_and_propagate(&state, id).await.map_err(internal)?;
     Ok(Json(serde_json::json!({ "parent_lock": { "until": until } })))
@@ -238,9 +241,12 @@ pub async fn list_adjustments(
 
 #[derive(Deserialize)]
 pub struct CreateAdjustmentBody {
-    pub target_date: String,
+    /// Default: the child's today.
+    pub target_date: Option<String>,
     pub adjustment_minutes: i32,
     pub reason: Option<String>,
+    /// Move today's allowed hours so added time can be used (default yes).
+    pub extend_window: Option<bool>,
 }
 
 pub async fn create_adjustment(
@@ -250,14 +256,14 @@ pub async fn create_adjustment(
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
     db::get_profile(&state.db, id).await.map_err(internal)?.ok_or_else(not_found)?;
 
-    let adj_id = db::create_adjustment(
-        &state.db, id, &body.target_date, body.adjustment_minutes,
-        body.reason.as_deref(), None,
+    let (adj_id, granted) = extra::add_day_time(
+        &state.db, id, body.target_date.as_deref(), body.adjustment_minutes,
+        body.reason.as_deref(), body.extend_window.unwrap_or(true), chrono::Utc::now(),
     ).await.map_err(internal)?;
 
     bump_and_propagate(&state, id).await.map_err(internal)?;
 
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": adj_id }))))
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": adj_id, "window_ends_at": granted.window_ends_at }))))
 }
 
 pub async fn lock_now(
@@ -266,16 +272,12 @@ pub async fn lock_now(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     db::get_profile(&state.db, id).await.map_err(internal)?.ok_or_else(not_found)?;
 
-    let today = Local::now().date_naive().to_string();
-    let used_secs = db::get_used_seconds_for_profile_today(&state.db, id, &today).await.map_err(internal)?;
-    let limits = db::get_daily_limits(&state.db, id).await.map_err(internal)?;
-    let weekday = db::weekday_for_date(&today);
-    let limit = limits.iter().find(|l| l.day_of_week == weekday)
-        .map(|l| l.allowed_minutes)
-        .unwrap_or(1440);
-    let adj = db::sum_adjustments_for_date(&state.db, id, &today).await.map_err(internal)?;
-    let used_min = (used_secs / 60) as i32;
-    let needed = lock_now_adjustment(limit, adj, used_min);
+    // a lock ends a pass and any extended hours
+    extra::end_pass(&state.db, id, chrono::Utc::now()).await.map_err(internal)?;
+    extra::clear_extensions(&state.db, id).await.map_err(internal)?;
+    let day = extra::today(&state.db, id, chrono::Utc::now()).await.map_err(internal)?;
+    let today = day.date.clone();
+    let needed = lock_now_adjustment(day.limit_minutes.unwrap_or(1440), day.adjustments_minutes, day.used_minutes);
     let adj_id = db::create_adjustment(&state.db, id, &today, needed, Some("lock_now"), None)
         .await.map_err(internal)?;
 

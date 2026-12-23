@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
-use common::child_usage::{AppUsageView, ChildUsage, GroupUsageView, TotalUsage};
+use common::child_usage::{AppUsageView, ChildExtra, ChildUsage, GroupUsageView, TotalUsage};
+use common::messages::TimeRequest;
+use tokio::sync::mpsc;
 use zbus::{interface, Connection};
 
 struct PerUid {
@@ -51,6 +53,35 @@ struct Shared {
 struct AgentIface {
     shared: Arc<Mutex<Shared>>,
     db: Arc<Mutex<crate::db::Db>>,
+    /// Requests for more time on their way to the server.
+    requests: mpsc::Sender<TimeRequest>,
+    last_request: Mutex<HashMap<u32, std::time::Instant>>,
+}
+
+/// A child can't flood the parent: one request in this long.
+const REQUEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Why a request for more time can't be sent; `None` if it can.
+fn refuse_request(db: &crate::db::Db, uid: u32, minutes: u32, group_id: Option<&str>, today: &str) -> Option<&'static str> {
+    if !(1..=240).contains(&minutes) {
+        return Some("minutes must be between 1 and 240");
+    }
+    if !db.get_managed_uids().is_ok_and(|u| u.contains(&uid)) {
+        return Some("this account has no limits");
+    }
+    if db.get_agent_mode().ok() != Some(crate::db::AgentMode::Online) {
+        return Some("offline: the request can't reach a parent");
+    }
+    if let Some(group) = group_id {
+        let groups = db.get_cached_app_groups(uid, today).unwrap_or_default();
+        if !groups.iter().any(|g| g.id == group) {
+            return Some("unknown app group");
+        }
+    }
+    if db.get_time_request(uid, today).ok().flatten().is_some_and(|r| r.status == "pending") {
+        return Some("a request is already waiting for an answer");
+    }
+    None
 }
 
 /// The calling connection's uid, from the bus: never taken from an argument,
@@ -106,6 +137,50 @@ impl AgentIface {
         serde_json::to_string(&child_usage(s.per_uid.get(&uid))).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
 
+    /// Asks a parent for `minutes` more, on the computer (`group_id` empty) or
+    /// for one app group. The answer shows up in `Extra` and as a notification.
+    async fn request_time(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        minutes: u32,
+        group_id: &str,
+    ) -> zbus::fdo::Result<()> {
+        let uid = caller_uid(&hdr, conn).await?;
+        let group = (!group_id.is_empty()).then(|| group_id.to_string());
+        let today = chrono::Local::now().date_naive().to_string();
+        let refusal = refuse_request(&*self.db.lock().await, uid, minutes, group.as_deref(), &today);
+        if let Some(why) = refusal {
+            return Err(zbus::fdo::Error::Failed(why.into()));
+        }
+        let mut last = self.last_request.lock().await;
+        if last.get(&uid).is_some_and(|t| t.elapsed() < REQUEST_PAUSE) {
+            return Err(zbus::fdo::Error::Failed("please wait a moment before asking again".into()));
+        }
+        self.requests
+            .try_send(TimeRequest { local_uid: uid, minutes, group_id: group })
+            .map_err(|_| zbus::fdo::Error::Failed("could not send the request".into()))?;
+        last.insert(uid, std::time::Instant::now());
+        Ok(())
+    }
+
+    /// The calling user's parent pass and request for more time, as JSON
+    /// (`common::child_usage::ChildExtra`).
+    async fn extra(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> zbus::fdo::Result<String> {
+        let uid = caller_uid(&hdr, conn).await?;
+        let today = chrono::Local::now().date_naive().to_string();
+        let db = self.db.lock().await;
+        let extra = ChildExtra {
+            pass_remaining_seconds: db.pass_remaining(uid, &today).ok().filter(|&s| s > 0),
+            request: db.get_time_request(uid, &today).ok().flatten(),
+        };
+        serde_json::to_string(&extra).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
     /// The calling user's last 7 days on this computer as JSON
     /// (`common::usage_history::UsageHistory`), for the window's week graph.
     async fn history(
@@ -124,9 +199,15 @@ impl AgentIface {
 pub struct Handle {
     shared: Arc<Mutex<Shared>>,
     _conn: Connection,
+    requests: std::sync::Mutex<Option<mpsc::Receiver<TimeRequest>>>,
 }
 
 impl Handle {
+    /// The children's requests for more time, for the one loop that sends them.
+    pub fn take_requests(&self) -> Option<mpsc::Receiver<TimeRequest>> {
+        self.requests.lock().expect("not poisoned").take()
+    }
+
     pub async fn update_uid(
         &self,
         uid: u32,
@@ -183,16 +264,40 @@ pub async fn start(server_url: String, db: Arc<Mutex<crate::db::Db>>) -> Result<
 
     let conn = Connection::system().await?;
     conn.request_name("org.screenguard.Agent").await?;
-    conn.object_server()
-        .at("/org/screenguard/Agent", AgentIface { shared: shared.clone(), db })
-        .await?;
+    let (requests, receiver) = mpsc::channel(16);
+    let iface = AgentIface { shared: shared.clone(), db, requests, last_request: Default::default() };
+    conn.object_server().at("/org/screenguard/Agent", iface).await?;
 
-    Ok(Handle { shared, _conn: conn })
+    Ok(Handle { shared, _conn: conn, requests: std::sync::Mutex::new(Some(receiver)) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_needs_a_managed_child_online_and_nothing_waiting() {
+        let db = crate::db::Db::open(Some(":memory:")).unwrap();
+        let day = "2026-12-23";
+        let refused = |uid, minutes, group: Option<&str>| refuse_request(&db, uid, minutes, group, day);
+        assert!(refused(1001, 30, None).is_some()); // nobody is managed yet
+        db.apply_config_push(&[crate::enforcement::test_config(1001)]).unwrap();
+        db.set_agent_mode(crate::db::AgentMode::Offline).unwrap();
+        assert!(refused(1001, 30, None).unwrap().starts_with("offline"));
+        db.set_agent_mode(crate::db::AgentMode::Online).unwrap();
+        assert_eq!(refused(1001, 30, None), None);
+        assert!(refused(1001, 0, None).is_some());
+        assert!(refused(1001, 241, None).is_some());
+        assert!(refused(1001, 30, Some("nope")).is_some());
+        let mut r = common::models::TimeRequestState { id: "r".into(), minutes: 30, group_id: None, status: "pending".into(), answer: None, granted_minutes: None };
+        db.set_time_request(1001, day, Some(&r)).unwrap();
+        assert!(refused(1001, 30, None).is_some());
+        // yesterday's unanswered request doesn't block today's
+        assert_eq!(refuse_request(&db, 1001, 30, None, "2026-12-24"), None);
+        r.status = "declined".into();
+        db.set_time_request(1001, day, Some(&r)).unwrap();
+        assert_eq!(refused(1001, 30, None), None);
+    }
 
     #[test]
     fn unknown_child_gets_an_empty_day() {

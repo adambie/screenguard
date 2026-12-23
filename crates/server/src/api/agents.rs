@@ -31,6 +31,8 @@ pub struct AgentResponse {
     pub web_filter_available: Option<bool>,
     /// Agent reports per-app usage (#27); `None` before it first connected.
     pub app_usage_available: Option<bool>,
+    /// Features the agent announced, e.g. `pass`.
+    pub capabilities: Vec<String>,
 }
 
 pub async fn list_agents(
@@ -65,6 +67,7 @@ pub async fn list_agents(
             upgradeable,
             web_filter_available: a.web_filter_available,
             app_usage_available: a.app_usage_available,
+            capabilities: a.capabilities,
         });
     }
     Ok(Json(serde_json::json!({ "agents": result })))
@@ -91,6 +94,7 @@ pub async fn get_agent(
         user_count, pairing_requested, upgradeable,
         web_filter_available: a.web_filter_available,
         app_usage_available: a.app_usage_available,
+        capabilities: a.capabilities,
     })))
 }
 

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveTime};
 use common::models::EnforceAction;
+use common::windows::{local_timestamp, TimeSpan};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -35,6 +36,12 @@ fn offline_evaluate(uid: u32, db: &Db) -> Result<EnforceAction> {
     let today = now.date_naive();
     let weekday = today.weekday().num_days_from_monday() as u8;
 
+    // A parent pass (#43) lifts everything, a parent's lock included.
+    let today_str = today.to_string();
+    if db.pass_remaining(uid, &today_str)? > 0 {
+        return Ok(EnforceAction::Allow);
+    }
+
     // 0. A parent's lock (#28) wins over time and schedules — and a "for today"
     // lock ends by itself at its `until`, even while offline.
     if db.get_cached_enforcement(uid)?.parent_locked_now() {
@@ -42,39 +49,34 @@ fn offline_evaluate(uid: u32, db: &Db) -> Result<EnforceAction> {
         return Ok(EnforceAction::Lock);
     }
 
-    // 1. Check schedule windows.
+    // 1. Check schedule windows, with the hours a parent added today.
     let schedules = db.get_cached_schedules(uid)?;
-    let (in_window, window_remaining_minutes) = if schedules.is_empty() {
-        (true, i32::MAX)
+    let window_remaining_minutes = if schedules.is_empty() {
+        i32::MAX
     } else {
-        let current_time = now.time();
-        let matching = schedules.iter().find(|s| {
-            s.day_of_week == weekday
-                && parse_time(&s.start_time)
-                    .zip(parse_time(&s.end_time))
-                    .map(|(start, end)| current_time >= start && current_time <= end)
-                    .unwrap_or(false)
-        });
-        match matching {
-            None => (false, 0),
-            Some(s) => {
-                let end = parse_time(&s.end_time).unwrap_or(NaiveTime::from_hms_opt(23, 59, 0).unwrap());
-                let secs = (end - current_time).num_seconds().max(0);
-                (true, (secs / 60) as i32)
-            }
-        }
+        let mut spans: Vec<TimeSpan> = schedules
+            .iter()
+            .filter(|s| s.day_of_week == weekday)
+            .filter_map(|s| {
+                Some(TimeSpan {
+                    start: local_timestamp(today, parse_time(&s.start_time)?),
+                    end: local_timestamp(today, parse_time(&s.end_time)?),
+                })
+            })
+            .collect();
+        spans.extend(db.get_extra_windows(uid)?);
+        let Some(end) = common::windows::open_until(&spans, now.timestamp()) else {
+            tracing::info!("uid={uid}: outside allowed schedule window (offline evaluation)");
+            return Ok(EnforceAction::Lock);
+        };
+        ((end - now.timestamp()) / 60) as i32
     };
-
-    if !in_window {
-        tracing::info!("uid={uid}: outside allowed schedule window (offline evaluation)");
-        return Ok(EnforceAction::Lock);
-    }
 
     // 2. Check daily limit.
     let limits = db.get_cached_daily_limits(uid)?;
-    let today_str = today.to_string();
     let time_remaining_minutes = if let Some(limit) = limits.iter().find(|l| l.day_of_week == weekday) {
-        let used_secs = db.get_usage_seconds(uid, &today_str)?;
+        // time under a pass doesn't count against the day
+        let used_secs = db.counted_usage_seconds(uid, &today_str)?;
         let adjustment = db.get_cached_adjustment(uid, &today_str)?;
         let used_minutes = (used_secs / 60) as i32;
         limit.allowed_minutes as i32 + adjustment - used_minutes
@@ -259,6 +261,29 @@ pub async fn execute_lock(
     Ok(true)
 }
 
+/// A managed child with no limits of any kind, for tests.
+#[cfg(test)]
+pub(crate) fn test_config(uid: u32) -> common::models::UserConfig {
+    common::models::UserConfig {
+        local_uid: uid,
+        profile_id: uuid::Uuid::new_v4(),
+        status: common::models::UserStatus::Managed,
+        schedules: Vec::new(),
+        daily_limits: Vec::new(),
+        adjustments_today: 0,
+        adjustment_message: None,
+        lockout_grace_minutes: 5,
+        preserve_tasks_on_lock: false,
+        warning_thresholds_minutes: vec![15, 5, 1],
+        language: "en".to_string(),
+        blocked_domains: Vec::new(),
+        app_groups: Vec::new(),
+        app_approval: None,
+        parent_lock: None,
+        extra_windows: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod parent_lock_tests {
     use super::offline_evaluate;
@@ -282,6 +307,7 @@ mod parent_lock_tests {
             app_groups: Vec::new(),
             app_approval: None,
             parent_lock: lock,
+            extra_windows: Vec::new(),
         }
     }
 
@@ -392,4 +418,76 @@ pub async fn handle_midnight(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod extra_time_tests {
+    use super::{offline_evaluate, test_config};
+    use crate::db::Db;
+    use chrono::{Datelike, Local, NaiveTime};
+    use common::models::{DailyLimit, EnforceAction, ParentLock, Schedule, UserConfig};
+    use common::windows::TimeSpan;
+
+    fn today() -> String {
+        Local::now().date_naive().to_string()
+    }
+
+    /// Two minutes a day, and three of them used.
+    fn over_the_limit() -> (Db, UserConfig) {
+        let db = Db::open(Some(":memory:")).unwrap();
+        let mut cfg = test_config(1000);
+        cfg.daily_limits = (0..7).map(|d| DailyLimit { day_of_week: d, allowed_minutes: 2 }).collect();
+        db.apply_config_push(std::slice::from_ref(&cfg)).unwrap();
+        db.add_usage_seconds(1000, &today(), 180).unwrap();
+        (db, cfg)
+    }
+
+    #[test]
+    fn a_pass_holds_offline_until_it_is_used_up() {
+        let (db, mut cfg) = over_the_limit();
+        cfg.parent_lock = Some(ParentLock { until: None });
+        db.apply_config_push(&[cfg]).unwrap();
+        assert_eq!(offline_evaluate(1000, &db).unwrap(), EnforceAction::Lock);
+        db.set_pass(1000, &today(), Some(20)).unwrap();
+        assert_eq!(offline_evaluate(1000, &db).unwrap(), EnforceAction::Allow);
+        db.add_usage_seconds(1000, &today(), 15).unwrap();
+        db.use_pass(1000, &today(), 15).unwrap();
+        assert_eq!(offline_evaluate(1000, &db).unwrap(), EnforceAction::Allow);
+        db.add_usage_seconds(1000, &today(), 15).unwrap();
+        db.use_pass(1000, &today(), 15).unwrap();
+        assert_eq!(offline_evaluate(1000, &db).unwrap(), EnforceAction::Lock);
+        // only the pass's 20 s are left out of the day
+        assert_eq!(db.pass_used(1000, &today()).unwrap(), 20);
+        assert_eq!(db.counted_usage_seconds(1000, &today()).unwrap(), 190);
+    }
+
+    #[test]
+    fn a_pass_from_another_day_is_over() {
+        let (db, _) = over_the_limit();
+        db.set_pass(1000, "2000-01-01", Some(600)).unwrap();
+        assert_eq!(db.pass_remaining(1000, &today()).unwrap(), 0);
+        assert_eq!(offline_evaluate(1000, &db).unwrap(), EnforceAction::Lock);
+    }
+
+    #[test]
+    fn hours_added_by_a_parent_hold_offline() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        let mut cfg = test_config(1000);
+        // a window that is certainly over, or not yet begun, whenever this runs
+        let weekday = Local::now().weekday().num_days_from_monday() as u8;
+        let minute = NaiveTime::from_hms_opt(0, 1, 0).unwrap();
+        cfg.schedules = vec![Schedule { day_of_week: weekday, start_time: NaiveTime::MIN, end_time: minute }];
+        let now = chrono::Utc::now().timestamp();
+        if Local::now().time() < minute {
+            return; // inside the window in the first minute of a day
+        }
+        db.apply_config_push(std::slice::from_ref(&cfg)).unwrap();
+        assert_eq!(offline_evaluate(1000, &db).unwrap(), EnforceAction::Lock);
+        cfg.extra_windows = vec![TimeSpan { start: now - 60, end: now + 3600 }];
+        db.apply_config_push(std::slice::from_ref(&cfg)).unwrap();
+        assert_eq!(offline_evaluate(1000, &db).unwrap(), EnforceAction::Allow);
+        cfg.extra_windows = vec![TimeSpan { start: now - 3600, end: now - 60 }];
+        db.apply_config_push(&[cfg]).unwrap();
+        assert_eq!(offline_evaluate(1000, &db).unwrap(), EnforceAction::Lock);
+    }
 }

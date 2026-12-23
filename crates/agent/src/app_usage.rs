@@ -109,6 +109,8 @@ pub struct TrackedUser {
     pub groups: Vec<common::models::AppGroupConfig>,
     /// New-app approval lists; `None` when the mode is off.
     pub approval: Option<common::models::AppApprovalConfig>,
+    /// A parent pass is running: no group limits, no group time counted.
+    pub pass: bool,
 }
 
 impl AppTracker {
@@ -295,7 +297,7 @@ mod tests {
             group("games", RuleKind::Category, "Game"),
             group("all-desktop", RuleKind::Prefix, "desktop:"),
         ];
-        let users = [TrackedUser { uid: 1000, home, language: "en".into(), counting: true, groups, approval: None }];
+        let users = [TrackedUser { uid: 1000, home, language: "en".into(), counting: true, groups, approval: None, pass: false }];
         let t0 = Instant::now();
         assert!(tracker.tick(t0, &users).add.is_empty());
         let r = tracker.tick(t0 + SCAN_INTERVAL, &users);
@@ -325,7 +327,7 @@ mod tests {
             .add(P { pid: 13, ppid: 900, start: 9_000, comm: "chromium", exe: Some("/usr/bin/chromium"), argv: &["chromium", "--gapplication-service"], cgroup: cg, ..Default::default() });
         let home = fp.path().join("home");
         fixture::standard(&home.join(".local/share/applications"), &home.join(".config/autostart"));
-        let users = [TrackedUser { uid: 1000, home, language: "en".into(), counting: true, groups: vec![], approval: None }];
+        let users = [TrackedUser { uid: 1000, home, language: "en".into(), counting: true, groups: vec![], approval: None, pass: false }];
         for (window, counted) in [(false, false), (true, true)] {
             let mut tracker = AppTracker::new();
             tracker.scanner = ProcScanner::with_root(fp.path());
