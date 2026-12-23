@@ -559,6 +559,11 @@ impl HeartbeatLoop {
                     }
                 });
             }
+            if let Some(handle) = &self.status_handle {
+                let views = crate::app_limits::group_views(&u.groups, weekday, &local, &elsewhere, &u.language);
+                let apps = crate::app_limits::app_views(&u.groups, &db.get_app_usage_day(u.uid, today).unwrap_or_default());
+                handle.update_breakdown(u.uid, views, apps).await;
+            }
             status.insert(u.uid, s);
         }
         self.group_status = status;
@@ -878,6 +883,13 @@ impl HeartbeatLoop {
                             &lang,
                             entry.limit_today_minutes.is_some()
                                 || entry.current_window_ends_at.is_some(),
+                            crate::status_dbus::TotalUpdate {
+                                used_seconds: entry.used_today_minutes as u64 * 60,
+                                limit_seconds: entry.limit_today_minutes.map(|l| {
+                                    (l as i64 + entry.adjustments_today_minutes as i64).max(0) as u64 * 60
+                                }),
+                                window_ends_at: entry.current_window_ends_at.map(|t| t.format("%H:%M").to_string()),
+                            },
                         ).await;
                     }
                 }

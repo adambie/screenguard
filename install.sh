@@ -29,6 +29,32 @@ verify_checksum() {
     [[ "$expected" == "$actual" ]] || error "Checksum mismatch for $(basename "$file") — download may be corrupt, aborting"
     info "Checksum OK: $(basename "$file")"
 }
+# The child's dashboard window (#48), opened from the tray. Optional: a release
+# without it (or a failed download) still installs everything else, the tray
+# then just has no window to open. Sets HAVE_DASHBOARD=1 on success.
+download_dashboard() {
+    HAVE_DASHBOARD=0
+    local expected actual
+    info "Downloading screenguard-dashboard..."
+    if curl -fsSL "${RELEASES_URL}/screenguard-dashboard-${BIN_ARCH}" -o "${TMP}/screenguard-dashboard" \
+        && expected=$(curl -fsSL "${RELEASES_URL}/screenguard-dashboard-${BIN_ARCH}.sha256") \
+        && actual=$(sha256sum "${TMP}/screenguard-dashboard" | awk '{print $1}') \
+        && [[ "$expected" == "$actual" ]]; then
+        chmod +x "${TMP}/screenguard-dashboard"
+        info "Checksum OK: screenguard-dashboard"
+        HAVE_DASHBOARD=1
+    else
+        rm -f "${TMP}/screenguard-dashboard"
+        echo "  ! screenguard-dashboard not available for ${BIN_ARCH}, skipping (the tray works without it)"
+    fi
+}
+install_dashboard() {
+    [[ ${HAVE_DASHBOARD:-0} -eq 1 ]] || return 0
+    # a running window holds the binary: close it, `install` replaces by rename
+    pkill -f "^${INSTALL_DIR}/screenguard-dashboard( |\$)" 2>/dev/null || true
+    install -m 755 "${TMP}/screenguard-dashboard" "${INSTALL_DIR}/screenguard-dashboard"
+    info "Installed ${INSTALL_DIR}/screenguard-dashboard"
+}
 
 # Always read from /dev/tty so interactive prompts work when piped through curl.
 ask() {
@@ -192,7 +218,7 @@ if [[ $MODE == uninstall ]]; then
     [[ $SERVER_INSTALLED -eq 1 ]] && echo "  • screenguard-server binary and systemd unit"
     if [[ $AGENT_INSTALLED -eq 1 ]]; then
         echo "  • screenguard-agent binary and systemd unit"
-        echo "  • screenguard-tray binary and XDG autostart entry"
+        echo "  • screenguard-tray and screenguard-dashboard binaries, XDG autostart entry"
     fi
     [[ $WEBUI_INSTALLED -eq 1 ]] && echo "  • screenguard-webui (${WEBUI_DIR}) and systemd unit"
     echo "  • Systemd units in ${SYSTEMD_DIR}/"
@@ -224,7 +250,7 @@ if [[ $MODE == uninstall ]]; then
     done
 
     header "Removing files"
-    for bin in screenguard-server screenguard-agent screenguard-agent.prev screenguard-tray; do
+    for bin in screenguard-server screenguard-agent screenguard-agent.prev screenguard-tray screenguard-dashboard; do
         if [[ -f "${INSTALL_DIR}/${bin}" ]]; then
             rm -f "${INSTALL_DIR}/${bin}"
             info "Removed ${INSTALL_DIR}/${bin}"
@@ -301,6 +327,7 @@ if [[ $MODE == update ]]; then
     if [[ $AGENT_INSTALLED -eq 1 ]]; then
         echo "  • screenguard-agent"
         echo "  • screenguard-tray"
+        echo "  • screenguard-dashboard"
     fi
     [[ $WEBUI_INSTALLED -eq 1 ]] && echo "  • screenguard-webui"
     echo "  • systemd service units"
@@ -331,6 +358,7 @@ if [[ $MODE == update ]]; then
         chmod +x "${TMP}/screenguard-tray"
         download "${RELEASES_URL}/screenguard-tray.desktop" "${TMP}/screenguard-tray.desktop"
         download "${RELEASES_URL}/screenguard-dbus.conf" "${TMP}/screenguard-dbus.conf"
+        download_dashboard
     fi
     if [[ $WEBUI_INSTALLED -eq 1 ]]; then
         info "Downloading screenguard-webui..."
@@ -378,6 +406,7 @@ if [[ $MODE == update ]]; then
         cp "${TMP}/screenguard-dbus.conf" "/etc/dbus-1/system.d/screenguard-dbus.conf"
         systemctl reload dbus 2>/dev/null || true
         info "Updated screenguard-tray"
+        install_dashboard
         if grep -qE '^hosts:.*( resolve | resolve$)' /etc/nsswitch.conf; then
             mkdir -p "${CONFIG_DIR}"
             grep '^hosts:' /etc/nsswitch.conf > "${CONFIG_DIR}/.nsswitch_hosts_orig"
@@ -680,6 +709,7 @@ if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
     chmod +x "${TMP}/screenguard-tray"
     download "${RELEASES_URL}/screenguard-tray.desktop" "${TMP}/screenguard-tray.desktop"
     download "${RELEASES_URL}/screenguard-dbus.conf" "${TMP}/screenguard-dbus.conf"
+    download_dashboard
 fi
 
 if [[ $INSTALL_WEBUI -eq 1 ]]; then
@@ -757,6 +787,7 @@ if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
     info "Installed ${INSTALL_DIR}/screenguard-agent"
     cp "${TMP}/screenguard-tray" "${INSTALL_DIR}/screenguard-tray"
     info "Installed ${INSTALL_DIR}/screenguard-tray"
+    install_dashboard
     mkdir -p /etc/xdg/autostart
     cp "${TMP}/screenguard-tray.desktop" "/etc/xdg/autostart/screenguard-tray.desktop"
     info "Installed /etc/xdg/autostart/screenguard-tray.desktop"

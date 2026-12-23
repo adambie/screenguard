@@ -1,0 +1,31 @@
+[package]
+name = "dashboard"
+version = "0.1.0"
+edition = "2024"
+
+# The child's dashboard window (#48), opened from the tray. Built for the
+# *-linux-gnu targets (not musl like the other binaries): the window loads the
+# desktop's Wayland/X11 libraries at run time, which a static binary can't.
+
+[[bin]]
+name = "screenguard-dashboard"
+path = "src/main.rs"
+
+[dependencies]
+common = { path = "../common" }
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "software-renderer-systemfonts",
+    "software-renderer-path",
+    "accessibility",
+] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "unstable-locales"] }
+
+[build-dependencies]
+slint-build = "1.19"

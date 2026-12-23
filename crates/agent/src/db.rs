@@ -592,6 +592,17 @@ impl Db {
         Ok(rows)
     }
 
+    /// One child's apps on `date` (YYYY-MM-DD) as (app id, name, categories, seconds).
+    pub fn get_app_usage_day(&self, uid: u32, date: &str) -> Result<Vec<(String, String, String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, display_name, categories, seconds FROM app_usage_log WHERE local_uid = ?1 AND date = ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![uid, date], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Marks a row synced only if it still holds the total that was sent, so
     /// seconds added in between are picked up by the next sync.
     pub fn mark_app_usage_synced(&self, row: &AppUsageRow) -> Result<()> {

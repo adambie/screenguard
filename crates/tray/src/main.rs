@@ -1,4 +1,9 @@
 mod i18n;
+mod icon;
+
+use common::child_usage::ChildUsage;
+use common::tray_settings::TraySettings;
+use icon::IconKind;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,6 +25,9 @@ trait AgentInterface {
 
     /// Like `status`, plus whether a daily limit or schedule window applies today.
     async fn status2(&self, uid: u32) -> zbus::Result<(i64, String, u64, String, String, bool)>;
+
+    /// The caller's day as JSON (`ChildUsage`); agents from #48 on.
+    async fn usage(&self) -> zbus::Result<String>;
 }
 
 /// Agent status as seen by the tray. `limited` is `None` when talking to an
@@ -31,6 +39,8 @@ struct AgentStatus {
     server_url: String,
     language: String,
     limited: Option<bool>,
+    /// From agents with `Usage` (#48): today's limit and the groups.
+    usage: Option<ChildUsage>,
 }
 
 async fn fetch_status(agent: &AgentInterfaceProxy<'_>, uid: u32) -> zbus::Result<AgentStatus> {
@@ -44,10 +54,11 @@ async fn fetch_status(agent: &AgentInterfaceProxy<'_>, uid: u32) -> zbus::Result
             server_url,
             language,
             limited: Some(limited),
+            usage: agent.usage().await.ok().and_then(|j| serde_json::from_str(&j).ok()),
         });
     }
     let (remaining_seconds, enforce, updated_at, server_url, language) = agent.status(uid).await?;
-    Ok(AgentStatus { remaining_seconds, enforce, updated_at, server_url, language, limited: None })
+    Ok(AgentStatus { remaining_seconds, enforce, updated_at, server_url, language, limited: None, usage: None })
 }
 
 // ── tray state ────────────────────────────────────────────────────────────────
@@ -58,6 +69,9 @@ struct TrayState {
     icon_name: String,
     title: String,
     tooltip: String,
+    icon: IconKind,
+    /// Text beside the icon (AppIndicator hosts); empty when switched off.
+    label: String,
 }
 
 impl TrayState {
@@ -67,22 +81,53 @@ impl TrayState {
             icon_name: "chronometer".into(),
             title: "ScreenGuard".into(),
             tooltip: i18n::tooltip_unavailable(lang).into(),
+            icon: IconKind::Offline,
+            label: String::new(),
         }
     }
 
-    fn from_status(st: &AgentStatus) -> Self {
+    fn from_status(st: &AgentStatus, settings: &TraySettings) -> Self {
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        Self::from_values(
+        let mut s = Self::from_values(
             st.remaining_seconds,
             &st.enforce,
             st.updated_at,
             &st.language,
             st.limited,
             now_ts,
-        )
+        );
+        if let Some(u) = &st.usage {
+            s.add_usage(u);
+        }
+        if settings.show_label && s.is_active() {
+            s.label = s.title.clone();
+        }
+        s
+    }
+
+    /// With the agent's `Usage`: the bar on the icon, and the limited groups in the tooltip.
+    fn add_usage(&mut self, u: &ChildUsage) {
+        if let IconKind::Normal { fraction } | IconKind::Low { fraction } = &mut self.icon
+            && let Some(l) = u.total.limit_seconds.filter(|&l| l > 0)
+        {
+            *fraction = Some((u.total.remaining_seconds.max(0) as f32 / l as f32).min(1.0));
+        }
+        if !self.is_active() {
+            return;
+        }
+        let lang = u.language.as_str();
+        for g in u.groups.iter().filter(|g| g.limit_seconds.is_some()) {
+            let left = g.remaining_seconds().unwrap_or(0);
+            let text = if g.limit_seconds == Some(0) || left <= 0 {
+                i18n::group_none_left(lang).to_string()
+            } else {
+                i18n::group_left(lang, &fmt_remaining(left))
+            };
+            self.tooltip.push_str(&format!("\n{}: {text}", g.name));
+        }
     }
 
     fn from_values(
@@ -108,12 +153,16 @@ impl TrayState {
                 icon_name: "system-lock-screen".into(),
                 title: "Locked".into(),
                 tooltip: i18n::tooltip_locked(lang).into(),
+                icon: IconKind::Locked,
+                label: String::new(),
             },
             "warn" => Self {
                 status: "Active".into(),
                 icon_name: "dialog-warning".into(),
                 title: fmt_remaining(effective),
                 tooltip: i18n::tooltip_warning(lang, &fmt_remaining(effective)),
+                icon: icon::kind_for("warn", false, false, effective, None),
+                label: String::new(),
             },
             _ => {
                 // Older agents don't report `limited`; the server sends a full
@@ -134,6 +183,8 @@ impl TrayState {
                     icon_name: "chronometer".into(),
                     title,
                     tooltip,
+                    icon: icon::kind_for("allow", false, unlimited, effective, None),
+                    label: String::new(),
                 }
             }
         }
@@ -177,101 +228,6 @@ fn read_uid() -> u32 {
         .unwrap_or(1000)
 }
 
-// ── bitmap font renderer ──────────────────────────────────────────────────────
-
-const FONT_W: usize = 4;
-const FONT_H: usize = 5;
-
-const GLYPHS: &[(char, [u8; FONT_H])] = &[
-    ('0', [0b0110, 0b1010, 0b1010, 0b1010, 0b0110]),
-    ('1', [0b0010, 0b0110, 0b0010, 0b0010, 0b0111]),
-    ('2', [0b0110, 0b1010, 0b0100, 0b1000, 0b1110]),
-    ('3', [0b1110, 0b0010, 0b0110, 0b0010, 0b1110]),
-    ('4', [0b1010, 0b1010, 0b1110, 0b0010, 0b0010]),
-    ('5', [0b1110, 0b1000, 0b1110, 0b0010, 0b1110]),
-    ('6', [0b0110, 0b1000, 0b1110, 0b1010, 0b0110]),
-    ('7', [0b1110, 0b0010, 0b0100, 0b0100, 0b0100]),
-    ('8', [0b0110, 0b1010, 0b0110, 0b1010, 0b0110]),
-    ('9', [0b0110, 0b1010, 0b0110, 0b0010, 0b0110]),
-    ('h', [0b1000, 0b1000, 0b1110, 0b1010, 0b1010]),
-    ('m', [0b0000, 0b1010, 0b1110, 0b1010, 0b1010]),
-    ('s', [0b0110, 0b1000, 0b0110, 0b0010, 0b1100]),
-    ('U', [0b1010, 0b1010, 0b1010, 0b1010, 0b0110]),
-    ('L', [0b1000, 0b1000, 0b1000, 0b1000, 0b1110]),
-    ('!', [0b0100, 0b0100, 0b0100, 0b0000, 0b0100]),
-    ('<', [0b0010, 0b0100, 0b1000, 0b0100, 0b0010]),
-    (' ', [0b0000, 0b0000, 0b0000, 0b0000, 0b0000]),
-];
-
-fn glyph(c: char) -> [u8; FONT_H] {
-    GLYPHS
-        .iter()
-        .find(|(ch, _)| *ch == c)
-        .map(|(_, g)| *g)
-        .unwrap_or([0u8; FONT_H])
-}
-
-fn render_text_icon(text: &str, fg: u32, bg: u32) -> (i32, i32, Vec<u8>) {
-    const W: usize = 22;
-    const H: usize = 22;
-    const SCALE: usize = 2;
-
-    let chars: Vec<char> = text.chars().collect();
-    let text_w = chars.len() * (FONT_W * SCALE + 1);
-    let text_h = FONT_H * SCALE;
-
-    let x0 = ((W as isize - text_w as isize) / 2).max(0) as usize;
-    let y0 = ((H as isize - text_h as isize) / 2).max(0) as usize;
-
-    let mut buf = vec![bg; W * H];
-
-    for (ci, &c) in chars.iter().enumerate() {
-        let glyph_data = glyph(c);
-        let cx = x0 + ci * (FONT_W * SCALE + 1);
-        for row in 0..FONT_H {
-            for col in 0..FONT_W {
-                let bit = (glyph_data[row] >> (FONT_W - 1 - col)) & 1;
-                if bit == 1 {
-                    for dy in 0..SCALE {
-                        for dx in 0..SCALE {
-                            let px = cx + col * SCALE + dx;
-                            let py = y0 + row * SCALE + dy;
-                            if px < W && py < H {
-                                buf[py * W + px] = fg;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let bytes: Vec<u8> = buf.iter().flat_map(|&px| px.to_be_bytes()).collect();
-    (W as i32, H as i32, bytes)
-}
-
-/// Short label for the KDE pixmap: first space-separated word of title.
-/// "1h 23m" → "1h", "45m 30s" → "45m", "Unlimited" → "U", "Locked" → "L!"
-fn pixmap_label(state: &TrayState) -> String {
-    match state.title.as_str() {
-        "Unlimited" => "U".into(),
-        "Locked" => "L!".into(),
-        other => other.split_whitespace().next().unwrap_or("").to_string(),
-    }
-}
-
-fn make_pixmap(state: &TrayState) -> Vec<(i32, i32, Vec<u8>)> {
-    let fg: u32 = match state.status.as_str() {
-        "NeedsAttention" => 0xFF_FF4444,
-        "Active" if state.icon_name == "dialog-warning" => 0xFF_FFA500,
-        _ => 0xFF_FFFFFF,
-    };
-    let bg: u32 = 0x00_000000;
-    let label = pixmap_label(state);
-    let (w, h, data) = render_text_icon(&label, fg, bg);
-    vec![(w, h, data)]
-}
-
 // ── com.canonical.dbusmenu ────────────────────────────────────────────────────
 
 type MenuProps = HashMap<String, OwnedValue>;
@@ -307,6 +263,7 @@ fn separator_item(id: i32) -> OwnedValue {
 
 struct DbusMenu {
     server_url: Arc<std::sync::Mutex<String>>,
+    language: Arc<std::sync::Mutex<String>>,
 }
 
 #[interface(name = "com.canonical.dbusmenu")]
@@ -322,6 +279,7 @@ impl DbusMenu {
         let children = vec![
             label_item(10, version_label, false),
             separator_item(11),
+            label_item(3, i18n::menu_open_dashboard(&self.language.lock().unwrap()), true),
             label_item(1, "Open Admin Page", has_url),
             separator_item(2),
             label_item(99, "Quit", true),
@@ -349,6 +307,7 @@ impl DbusMenu {
                     let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
                 }
             }
+            3 => open_dashboard(),
             99 => std::process::exit(0),
             _ => {}
         }
@@ -429,19 +388,20 @@ impl Sni {
         self.state.lock().await.status.clone()
     }
 
+    /// Empty, so hosts draw `icon_pixmap` instead of a theme icon (#48).
     #[zbus(property)]
-    async fn icon_name(&self) -> String {
-        self.state.lock().await.icon_name.clone()
+    fn icon_name(&self) -> &str {
+        ""
     }
 
     #[zbus(property)]
     async fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        make_pixmap(&*self.state.lock().await)
+        icon::pixmaps(self.state.lock().await.icon)
     }
 
     #[zbus(property)]
     async fn x_ayatana_label(&self) -> String {
-        self.state.lock().await.title.clone()
+        self.state.lock().await.label.clone()
     }
 
     #[zbus(property)]
@@ -459,7 +419,7 @@ impl Sni {
     async fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
         let state = self.state.lock().await;
         (
-            "chronometer".to_string(),
+            String::new(),
             vec![],
             "ScreenGuard".to_string(),
             state.tooltip.clone(),
@@ -469,7 +429,7 @@ impl Sni {
     // Individual properties kept for compatibility with other environments.
     #[zbus(property)]
     fn tool_tip_icon_name(&self) -> &str {
-        "chronometer"
+        ""
     }
 
     #[zbus(property)]
@@ -487,7 +447,10 @@ impl Sni {
         self.state.lock().await.tooltip.clone()
     }
 
-    fn activate(&self, _x: i32, _y: i32) {}
+    /// Left click: open the dashboard, or close it when it's open (#48).
+    fn activate(&self, _x: i32, _y: i32) {
+        open_dashboard();
+    }
     fn context_menu(&self, _x: i32, _y: i32) {}
     fn secondary_activate(&self, _x: i32, _y: i32) {}
 
@@ -509,6 +472,19 @@ impl Sni {
         label: &str,
         guide: &str,
     ) -> zbus::Result<()>;
+}
+
+/// Starts `screenguard-dashboard` (next to this binary, else from PATH). A
+/// dashboard already running in the session takes it as a toggle and closes.
+fn open_dashboard() {
+    let next_to_us = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("screenguard-dashboard")))
+        .filter(|p| p.exists());
+    let cmd = next_to_us.unwrap_or_else(|| "screenguard-dashboard".into());
+    if let Err(e) = std::process::Command::new(&cmd).spawn() {
+        eprintln!("Could not start {}: {e}", cmd.display());
+    }
 }
 
 // ── StatusNotifierWatcher proxy ───────────────────────────────────────────────
@@ -565,7 +541,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // GNOME AppIndicator caches the initial status and drops Passive icons.
     let initial_state = loop {
         if let Ok(st) = fetch_status(&agent, uid).await {
-            let s = TrayState::from_status(&st);
+            let s = TrayState::from_status(&st, &TraySettings::load());
             if s.is_active() {
                 break s;
             }
@@ -574,6 +550,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let server_url = Arc::new(std::sync::Mutex::new(String::new()));
+    let language = Arc::new(std::sync::Mutex::new(String::from("en")));
     let state = Arc::new(Mutex::new(initial_state));
 
     let pid = std::process::id();
@@ -588,7 +565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     conn.object_server()
         .at(
             "/StatusNotifierItem/Menu",
-            DbusMenu { server_url: server_url.clone() },
+            DbusMenu { server_url: server_url.clone(), language: language.clone() },
         )
         .await?;
 
@@ -602,6 +579,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let emitter = iface_ref.signal_emitter().clone();
 
+    if TraySettings::load().open_at_login {
+        open_dashboard();
+    }
+
     // Poll agent every 2 s and push SNI signals on change.
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -612,15 +593,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(_) => continue,
         };
 
-        let new_state = TrayState::from_status(&st);
+        let new_state = TrayState::from_status(&st, &TraySettings::load());
         *server_url.lock().unwrap() = st.server_url;
+        *language.lock().unwrap() = st.language;
         let mut current = state.lock().await;
 
         if new_state != *current {
             let new_status = new_state.status.clone();
-            let new_title = new_state.title.clone();
-            let icon_changed = new_state.icon_name != current.icon_name
-                || new_state.title != current.title;
+            let new_label = new_state.label.clone();
+            let label_changed = new_state.label != current.label;
+            let icon_changed = new_state.icon != current.icon;
             let status_changed = new_state.status != current.status;
             let title_changed = new_state.title != current.title;
             let tooltip_changed = new_state.tooltip != current.tooltip;
@@ -629,7 +611,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if title_changed {
                 let _ = Sni::new_title(&emitter).await;
-                let _ = Sni::x_ayatana_new_label(&emitter, &new_title, "00h 00m").await;
+            }
+            if label_changed {
+                let _ = Sni::x_ayatana_new_label(&emitter, &new_label, "00h 00m").await;
             }
             if icon_changed {
                 let _ = Sni::new_icon(&emitter).await;
@@ -667,7 +651,7 @@ mod tests {
         let s = state(1440 * 60, "allow", Some(false));
         assert_eq!(s.title, "Unlimited");
         assert_eq!(s.tooltip, "No time limit today");
-        assert_eq!(pixmap_label(&s), "U");
+        assert_eq!(s.icon, IconKind::Unlimited);
     }
 
     #[test]
@@ -684,7 +668,7 @@ mod tests {
     fn short_remaining_shows_minutes() {
         let s = state(45 * 60, "allow", Some(true));
         assert_eq!(s.title, "45m");
-        assert_eq!(pixmap_label(&s), "45m");
+        assert_eq!(s.icon, IconKind::Normal { fraction: None });
     }
 
     #[test]
@@ -700,7 +684,7 @@ mod tests {
         let s = state(60, "warn", Some(true));
         assert_eq!(s.title, "<1m");
         assert_eq!(s.tooltip, "Warning — <1m remaining");
-        assert_eq!(pixmap_label(&s), "<1m");
+        assert_eq!(s.icon, IconKind::LastMinutes(1));
         assert_eq!(state(2 * 60, "warn", Some(true)).title, "2m");
     }
 
@@ -722,7 +706,7 @@ mod tests {
         let s = state(0, "lock", Some(true));
         assert_eq!(s.status, "NeedsAttention");
         assert_eq!(s.title, "Locked");
-        assert_eq!(pixmap_label(&s), "L!");
+        assert_eq!(s.icon, IconKind::Locked);
     }
 
     #[test]
@@ -736,5 +720,34 @@ mod tests {
     fn localized_tooltip() {
         let s = TrayState::from_values(2 * 3600, "allow", NOW, "de", Some(true), NOW);
         assert_eq!(s.tooltip, "Noch 2h 00m heute");
+    }
+
+    #[test]
+    fn usage_adds_the_bar_and_limited_groups_to_the_tooltip() {
+        use common::child_usage::{GroupUsageView, TotalUsage};
+        let g = |id: &str, limit: Option<u64>, used: u64| GroupUsageView { id: id.into(), name: id.into(), builtin: None, limit_seconds: limit, used_seconds: used };
+        let u = ChildUsage {
+            language: "en".into(),
+            total: TotalUsage { limit_seconds: Some(4 * 3600), remaining_seconds: 3600, limited: true, ..Default::default() },
+            groups: vec![g("Games", Some(3600), 2700), g("School", None, 60), g("Chat", Some(0), 0)],
+            ..Default::default()
+        };
+        let mut s = state(3600, "allow", Some(true));
+        s.add_usage(&u);
+        assert_eq!(s.icon, IconKind::Normal { fraction: Some(0.25) });
+        assert_eq!(s.tooltip, "1h 00m remaining today\nGames: 15m left\nChat: no time left");
+    }
+
+    #[test]
+    fn label_follows_the_setting() {
+        let st = AgentStatus {
+            remaining_seconds: 1800, enforce: "allow".into(), updated_at: 0, server_url: String::new(),
+            language: "en".into(), limited: Some(true), usage: None,
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let st = AgentStatus { updated_at: now, ..st };
+        assert_eq!(TrayState::from_status(&st, &TraySettings::default()).label, "30m");
+        let off = TraySettings { show_label: false, ..Default::default() };
+        assert_eq!(TrayState::from_status(&st, &off).label, "");
     }
 }
