@@ -36,7 +36,6 @@ struct AgentStatus {
     remaining_seconds: i64,
     enforce: String,
     updated_at: u64,
-    server_url: String,
     language: String,
     limited: Option<bool>,
     /// From agents with `Usage` (#48): today's limit and the groups.
@@ -44,21 +43,20 @@ struct AgentStatus {
 }
 
 async fn fetch_status(agent: &AgentInterfaceProxy<'_>, uid: u32) -> zbus::Result<AgentStatus> {
-    if let Ok((remaining_seconds, enforce, updated_at, server_url, language, limited)) =
+    if let Ok((remaining_seconds, enforce, updated_at, _server_url, language, limited)) =
         agent.status2(uid).await
     {
         return Ok(AgentStatus {
             remaining_seconds,
             enforce,
             updated_at,
-            server_url,
             language,
             limited: Some(limited),
             usage: agent.usage().await.ok().and_then(|j| serde_json::from_str(&j).ok()),
         });
     }
-    let (remaining_seconds, enforce, updated_at, server_url, language) = agent.status(uid).await?;
-    Ok(AgentStatus { remaining_seconds, enforce, updated_at, server_url, language, limited: None, usage: None })
+    let (remaining_seconds, enforce, updated_at, _server_url, language) = agent.status(uid).await?;
+    Ok(AgentStatus { remaining_seconds, enforce, updated_at, language, limited: None, usage: None })
 }
 
 // ── tray state ────────────────────────────────────────────────────────────────
@@ -255,14 +253,12 @@ fn label_item(id: i32, label: &str, enabled: bool) -> OwnedValue {
     item_ov(id, props)
 }
 
-fn separator_item(id: i32) -> OwnedValue {
-    let mut props = MenuProps::new();
-    props.insert("type".into(), str_ov("separator"));
-    item_ov(id, props)
-}
 
+/// The menu is a single "Show my time" item (#48). Ubuntu's AppIndicator only
+/// shows icons that have a menu and opens it on a left click (a double click
+/// sends Activate), so the menu must exist; version and admin link were dropped,
+/// the version is in the dashboard's footer.
 struct DbusMenu {
-    server_url: Arc<std::sync::Mutex<String>>,
     language: Arc<std::sync::Mutex<String>>,
 }
 
@@ -274,16 +270,7 @@ impl DbusMenu {
         _recursion: i32,
         _props: Vec<String>,
     ) -> (u32, MenuItem) {
-        let has_url = !self.server_url.lock().unwrap().is_empty();
-        let version_label = concat!("ScreenGuard ", env!("SCREENGUARD_VERSION"));
-        let children = vec![
-            label_item(10, version_label, false),
-            separator_item(11),
-            label_item(3, i18n::menu_open_dashboard(&self.language.lock().unwrap()), true),
-            label_item(1, "Open Admin Page", has_url),
-            separator_item(2),
-            label_item(99, "Quit", true),
-        ];
+        let children = vec![label_item(3, i18n::menu_open_dashboard(&self.language.lock().unwrap()), true)];
         let root: MenuItem = (0, MenuProps::new(), children);
         (1u32, root)
     }
@@ -300,16 +287,8 @@ impl DbusMenu {
         if event_id != "clicked" {
             return;
         }
-        match id {
-            1 => {
-                let url = self.server_url.lock().unwrap().clone();
-                if !url.is_empty() {
-                    spawn_reaped(std::process::Command::new("xdg-open").arg(&url));
-                }
-            }
-            3 => open_dashboard(false),
-            99 => std::process::exit(0),
-            _ => {}
+        if id == 3 {
+            open_dashboard(false);
         }
     }
 
@@ -564,7 +543,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     };
 
-    let server_url = Arc::new(std::sync::Mutex::new(String::new()));
     let language = Arc::new(std::sync::Mutex::new(String::from("en")));
     let state = Arc::new(Mutex::new(initial_state));
 
@@ -580,7 +558,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     conn.object_server()
         .at(
             "/StatusNotifierItem/Menu",
-            DbusMenu { server_url: server_url.clone(), language: language.clone() },
+            DbusMenu { language: language.clone() },
         )
         .await?;
 
@@ -611,7 +589,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let new_state = TrayState::from_status(&st, &TraySettings::load());
-        *server_url.lock().unwrap() = st.server_url;
         *language.lock().unwrap() = st.language;
         let mut current = state.lock().await;
 
@@ -758,7 +735,7 @@ mod tests {
     #[test]
     fn label_follows_the_setting() {
         let st = AgentStatus {
-            remaining_seconds: 1800, enforce: "allow".into(), updated_at: 0, server_url: String::new(),
+            remaining_seconds: 1800, enforce: "allow".into(), updated_at: 0,
             language: "en".into(), limited: Some(true), usage: None,
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
