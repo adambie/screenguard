@@ -151,23 +151,24 @@ fn start_lock_flow(uid: u32) -> u64 {
     *flow
 }
 
-/// What a lock flow does when its grace period is over.
+/// Where a lock flow stands after it has slept (the warning before locking, the
+/// grace period before ending the session).
 #[derive(Debug, PartialEq)]
-enum AfterGrace {
+enum LockFlow {
     /// The user was locked again since: the newer flow owns the lock now.
     Superseded,
     /// The lock was lifted in the meantime.
     Lifted,
-    Terminate,
+    Current,
 }
 
-fn after_grace(uid: u32, flow: u64, armed: bool) -> AfterGrace {
+fn lock_flow_state(uid: u32, flow: u64, armed: bool) -> LockFlow {
     if LATEST_LOCK_FLOW.lock().expect("not poisoned").get(&uid) != Some(&flow) {
-        AfterGrace::Superseded
+        LockFlow::Superseded
     } else if armed {
-        AfterGrace::Terminate
+        LockFlow::Current
     } else {
-        AfterGrace::Lifted
+        LockFlow::Lifted
     }
 }
 
@@ -213,6 +214,17 @@ pub async fn execute_lock(
             crate::dbus::warning_style(0),
         ).await;
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        // Unlock, extra time or a pass during the warning: don't lock after all,
+        // nothing would unlock the screen again.
+        let armed = locked_uids.lock().await.contains(&uid);
+        match lock_flow_state(uid, flow, armed) {
+            LockFlow::Superseded => return Ok(false),
+            LockFlow::Lifted => {
+                tracing::info!("uid={uid}: lock lifted during the warning — not locking");
+                return Ok(true);
+            }
+            LockFlow::Current => {}
+        }
     }
 
     tracing::info!("Locking sessions for uid={uid}: {:?}", session_ids);
@@ -232,20 +244,20 @@ pub async fn execute_lock(
     tokio::time::sleep(std::time::Duration::from_secs(grace_minutes as u64 * 60)).await;
 
     let armed = locked_uids.lock().await.contains(&uid);
-    match after_grace(uid, flow, armed) {
+    match lock_flow_state(uid, flow, armed) {
         // `false`: the caller must not forget the newer flow's lock.
-        AfterGrace::Superseded => {
+        LockFlow::Superseded => {
             tracing::info!("uid={uid}: grace period elapsed but a newer lock is running — leaving it to that one");
             return Ok(false);
         }
-        AfterGrace::Lifted => {
+        LockFlow::Lifted => {
             tracing::info!(
                 "uid={uid}: grace period elapsed but enforcement was lifted in the meantime \
                  — not terminating"
             );
             return Ok(true);
         }
-        AfterGrace::Terminate => {}
+        LockFlow::Current => {}
     }
 
     let still_active = {
@@ -331,7 +343,7 @@ mod parent_lock_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_grace, lock_behavior, should_warn_before_lock, start_lock_flow, AfterGrace, LockBehavior};
+    use super::{lock_behavior, lock_flow_state, should_warn_before_lock, start_lock_flow, LockBehavior, LockFlow};
 
     // Time runs out, the parent gives a few minutes, they run out too: the first
     // lock's timer must not cut the second grace period short.
@@ -339,17 +351,17 @@ mod tests {
     fn only_the_newest_lock_may_end_the_session() {
         let (uid, other) = (42_001, 42_002);
         let first = start_lock_flow(uid);
-        assert_eq!(after_grace(uid, first, true), AfterGrace::Terminate);
-        assert_eq!(after_grace(uid, first, false), AfterGrace::Lifted);
+        assert_eq!(lock_flow_state(uid, first, true), LockFlow::Current);
+        assert_eq!(lock_flow_state(uid, first, false), LockFlow::Lifted);
         let unrelated = start_lock_flow(other);
         let second = start_lock_flow(uid);
-        assert_eq!(after_grace(uid, first, true), AfterGrace::Superseded);
-        assert_eq!(after_grace(uid, second, true), AfterGrace::Terminate);
-        assert_eq!(after_grace(other, unrelated, true), AfterGrace::Terminate);
+        assert_eq!(lock_flow_state(uid, first, true), LockFlow::Superseded);
+        assert_eq!(lock_flow_state(uid, second, true), LockFlow::Current);
+        assert_eq!(lock_flow_state(other, unrelated, true), LockFlow::Current);
     }
 
     #[test]
-    fn preserve_off_terminates_after_grace() {
+    fn preserve_off_terminates_lock_flow_state() {
         assert_eq!(lock_behavior(false), LockBehavior::TerminateAfterGrace);
     }
 
