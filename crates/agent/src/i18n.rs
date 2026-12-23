@@ -226,7 +226,7 @@ pub fn notif_app_closing_body(lang: &str, app: &str, secs: u64) -> String {
         "fr" => format!("{app} va se fermer dans {secs} secondes."),
         "de" => format!("{app} wird in {secs} Sekunden geschlossen."),
         "pt" => format!("{app} vai fechar dentro de {secs} segundos."),
-        "pl" => format!("{app} zostanie zamknięta za {secs} sekund."),
+        "pl" => format!("Aplikacja {app} zostanie zamknięta za {secs} s."),
         "hu" => format!("{app} {secs} másodperc múlva bezárul."),
         _ => format!("{app} will close in {secs} seconds."),
     }
@@ -252,7 +252,7 @@ pub fn notif_app_closed_body(lang: &str, app: &str) -> String {
         "fr" => format!("{app} a été fermée."),
         "de" => format!("{app} wurde geschlossen."),
         "pt" => format!("{app} foi fechada."),
-        "pl" => format!("{app} została zamknięta."),
+        "pl" => format!("Aplikacja {app} została zamknięta."),
         "hu" => format!("{app} bezárult."),
         _ => format!("{app} was closed."),
     }
