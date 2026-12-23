@@ -199,7 +199,7 @@ async fn main() -> Result<()> {
         std::process::exit(crate::dbus::lock_cinnamon_as_current_user().await);
     }
 
-    // Handle --notify <summary> <body> [previous-id]: send a desktop notification as the
+    // Handle --notify <summary> <body> [previous-id] [normal|critical] [sound]: send a desktop notification as the
     // current user (closing the previous one first), print its id (the last line of
     // stdout) and exit. The agent spawns
     // itself under the target uid, so at this point we are already that user.
@@ -207,7 +207,8 @@ async fn main() -> Result<()> {
         let summary = args.get(2).map(String::as_str).unwrap_or("");
         let body = args.get(3).map(String::as_str).unwrap_or("");
         let replaces = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-        match crate::dbus::notify_as_current_user(summary, body, replaces).await {
+        let style = crate::dbus::parse_notice_style(args.get(5).map(String::as_str), args.get(6).map(String::as_str));
+        match crate::dbus::notify_as_current_user(summary, body, replaces, style).await {
             Ok(id) => println!("{id}"),
             Err(e) => tracing::warn!("Notification failed: {e}"),
         }
