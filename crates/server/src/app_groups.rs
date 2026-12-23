@@ -625,7 +625,8 @@ mod tests {
         let p = kid(&pool, "Kid").await;
         db::update_agent_user(&pool, au, Some(p), Some("managed")).await.unwrap();
         let games = list_groups(&pool, p).await.unwrap()[0].id.clone();
-        let today = chrono::Local::now().date_naive().to_string();
+        // the child's day: the test agents are in UTC
+        let today = chrono::Utc::now().date_naive().to_string();
         add_adjustment(&pool, &p.to_string(), &games, &today, 15).await.unwrap();
         add_adjustment(&pool, &p.to_string(), &games, &today, 30).await.unwrap();
         add_adjustment(&pool, &p.to_string(), &games, "2020-01-01", 60).await.unwrap();
