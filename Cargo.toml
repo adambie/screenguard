@@ -8,3 +8,13 @@ members = [
     "crates/dashboard",
 ]
 resolver = "2"
+
+# The dashboard (#48) is the biggest binary (Slint, fonts, accessibility):
+# release.yml builds it with this profile, size over speed and no symbols,
+# to keep every child's download small.
+[profile.dashboard]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
