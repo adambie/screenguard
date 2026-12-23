@@ -110,6 +110,9 @@ pub struct ClosedApp {
     /// with new-app approval on say so).
     #[serde(default)]
     pub waiting: bool,
+    /// The parents kept it closed after today's request.
+    #[serde(default)]
+    pub declined: bool,
 }
 
 /// Why the agent refused `RequestTime` or `RequestApp`: the D-Bus error's

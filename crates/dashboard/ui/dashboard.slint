@@ -677,6 +677,7 @@ export component DashboardWindow inherits Window {
     callback send-time();
     callback ask-app(string);
     callback close-ask();
+    callback open-closed();
 
     // settings
     in-out property <bool> show-settings: false;
@@ -811,7 +812,7 @@ export component DashboardWindow inherits Window {
                     clickable: true;
                     hint: s-closed-today;
                     accessible-label: closed-title;
-                    clicked => { show-closed = true; keys.focus(); }
+                    clicked => { open-closed(); show-closed = true; keys.focus(); }
                     HorizontalLayout {
                         padding: 14px;
                         padding-left: 16px;

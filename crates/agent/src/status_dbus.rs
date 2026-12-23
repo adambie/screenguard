@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(refuse_app_request(&db, 1001, "desktop:steam", day, &[]).unwrap_err(), refusal::NOT_CLOSED);
         let row = crate::db::ClosedAppRow {
             app_id: "desktop:steam".into(), name: "Steam".into(), icon: Some("steam".into()), categories: vec!["Game".into()],
-            reason: "new".into(), group_id: None, group_name: None, closed_at: 10, asked_at: None,
+            reason: "new".into(), group_id: None, group_name: None, closed_at: 10, asked_at: None, answer: None,
         };
         db.note_closed_app(1001, day, &row).unwrap();
         let req = refuse_app_request(&db, 1001, "desktop:steam", day, &[]).unwrap();
@@ -398,7 +398,7 @@ mod tests {
         db.set_agent_mode(crate::db::AgentMode::Offline).unwrap();
         assert_eq!(refuse_app_request(&db, 1001, "desktop:steam", day, &[]).unwrap_err(), refusal::OFFLINE);
         // the next day starts empty
-        db.note_closed_app(1001, "2026-12-24", &crate::db::ClosedAppRow { app_id: "desktop:x".into(), name: "X".into(), icon: None, categories: vec![], reason: "blocked".into(), group_id: None, group_name: None, closed_at: 40, asked_at: None }).unwrap();
+        db.note_closed_app(1001, "2026-12-24", &crate::db::ClosedAppRow { app_id: "desktop:x".into(), name: "X".into(), icon: None, categories: vec![], reason: "blocked".into(), group_id: None, group_name: None, closed_at: 40, asked_at: None, answer: None }).unwrap();
         assert!(db.closed_apps(1001, day).unwrap().is_empty());
     }
 

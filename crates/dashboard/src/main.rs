@@ -554,6 +554,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let r = rerender.clone();
     w.on_close_ask(move || r(&|m| m.ask_message.clear()));
     let r = rerender.clone();
+    w.on_open_closed(move || r(&|m| m.closed_message.clear()));
+    let r = rerender.clone();
     w.on_pick_target(move |i| r(&|m| m.ask_target = i.max(0) as usize));
     let r = rerender.clone();
     w.on_pick_amount(move |i| r(&|m| m.ask_amount = (i.max(0) as usize).min(ask::AMOUNTS.len() - 1)));
