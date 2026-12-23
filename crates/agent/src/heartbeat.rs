@@ -470,6 +470,9 @@ impl HeartbeatLoop {
                     crate::i18n::notif_app_needs_approval_title(lang).to_string(),
                     crate::i18n::notif_app_waiting_body(lang, &n.app_name),
                 ),
+                Reason::BlockList => {
+                    (crate::i18n::notif_app_block_list_title(lang, &n.app_name), crate::i18n::notif_app_block_list_body(lang).to_string())
+                }
                 Reason::Blocked => {
                     (crate::i18n::notif_group_blocked_title(lang, &n.group_name), crate::i18n::notif_app_closed_body(lang, &n.app_name))
                 }
