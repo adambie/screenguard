@@ -53,6 +53,9 @@
   </form>
 </div>
 
+{% set back = url_for('profile_detail', profile_id=profile.id) %}
+<div class="mt-3">{% include "_time_requests.html" %}</div>
+
 <!-- ── today's status ───────────────────────────────────────────────── -->
 <div class="card mb-4">
   <div class="card-header">{{ t('profile.card_today') }}</div>
@@ -100,6 +103,15 @@
               {{ ts.remaining_minutes | fmt_mins }}
             </div>
             <div style="font-size:.8rem;color:var(--t2);margin-bottom:14px">{{ t('profile.remaining_today') }}</div>
+            {% if ts['pass'] %}
+              <div class="badge text-bg-info mb-2" style="white-space:normal">{{ t('pass.active', time=(ts['pass'].remaining_seconds | fmt_secs)) }}</div>
+            {% endif %}
+            {% if ts.window %}
+              <div style="font-size:.75rem;color:var(--t2);margin-bottom:8px" id="allowedHours">
+                {% if ts.window.open %}{{ t('extra.hours_until', time=ts.window.ends_at) }}{% else %}{{ t('extra.hours_closed') }}{% endif %}
+                {% if ts.window.extended %}<span class="text-success">· {{ t('extra.extended') }}</span>{% endif %}
+              </div>
+            {% endif %}
             {# status bar #}
             {% if bar_type == 'nolimit' %}
               <div style="height:22px;border-radius:var(--r2);background:var(--ok);margin-bottom:7px"></div>
@@ -151,9 +163,15 @@
                       style="border-radius:20px;padding:5px 16px;font-size:13px">&#8853; +15m</button>
             </div>
             <form method="post" action="{{ url_for('add_adjustment', profile_id=profile.id) }}">
-              <input type="hidden" name="target_date" value="{{ today }}">
               <input type="hidden" name="minutes" id="adjMinutes" value="0">
               <input type="hidden" name="reason" value="">
+              <input type="hidden" name="extend_window" id="adjExtend" value="1">
+              <div id="adjHours" class="mb-2 d-none" style="font-size:12px;color:var(--t2)">
+                <div id="adjHoursText" class="mb-1"></div>
+                <label class="d-flex align-items-center gap-2 mb-0">
+                  <input type="checkbox" class="form-check-input mt-0" id="adjMove" checked> {{ t('extra.move_hours') }}
+                </label>
+              </div>
               <button id="adjApply" class="btn btn-primary w-100"
                       disabled style="opacity:.35;transition:opacity .15s">{{ t('profile.btn_apply') }}</button>
             </form>
@@ -166,6 +184,32 @@
             <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.07em;
                         color:var(--t2);margin-bottom:12px">{{ t('profile.card_screen_time') }}</div>
             <div class="d-flex flex-column gap-3">
+              {# #43: a pass lifts all limits for some minutes of use #}
+              <div id="parentPass">
+                <div style="font-size:13px;font-weight:600;margin-bottom:6px">{{ t('pass.title') }}</div>
+                {% if ts['pass'] %}
+                <div class="text-info mb-2" style="font-size:13px;font-weight:600">{{ t('pass.active', time=(ts['pass'].remaining_seconds | fmt_secs)) }}</div>
+                {% endif %}
+                <form method="post" action="{{ url_for('give_pass', profile_id=profile.id) }}" class="d-flex gap-1 mb-1">
+                  {% for m in [15, 30, 60] %}
+                  <button class="btn btn-sm btn-outline-info flex-fill px-1" name="minutes" value="{{ m }}">{{ '+' if ts['pass'] else '' }}{{ m }} {{ t('profile.min') }}</button>
+                  {% endfor %}
+                </form>
+                {% if ts['pass'] %}
+                <form method="post" action="{{ url_for('end_pass', profile_id=profile.id) }}">
+                  <button class="btn btn-sm btn-outline-secondary w-100">{{ t('pass.end') }}</button>
+                </form>
+                {% else %}
+                <div style="font-size:11.5px;color:var(--t2)">{{ t('pass.hint') }}</div>
+                {% endif %}
+                {% if needs_update_for_pass %}
+                <div class="mt-1" style="font-size:11.5px;color:var(--wa)" id="passNeedsUpdate">
+                  {{ t('pass.needs_update', computers=needs_update_for_pass | join(', ')) }}
+                  <a href="{{ url_for('agents') }}">{{ t('nav.agents') }}</a>
+                </div>
+                {% endif %}
+              </div>
+              <hr class="my-0">
               {# #28: a parent's lock, independent of time #}
               {% if ts.parent_lock %}
               <div class="d-flex align-items-center gap-2" style="font-size:13px;color:var(--er);font-weight:600">
@@ -197,7 +241,6 @@
                  negative adjustments (the previous "Unlock"). #}
               {% if can_unlock %}
               <form method="post" action="{{ url_for('add_adjustment', profile_id=profile.id) }}">
-                <input type="hidden" name="target_date" value="{{ today }}">
                 <input type="hidden" name="minutes" value="{{ ((ts.adjustments_minutes or 0) * -1) | int }}">
                 <input type="hidden" name="reason" value="unlock">
                 <button type="submit"
@@ -495,6 +538,26 @@ SGDayRules.mount(document.getElementById('windowsRules'), {
   document.getElementById('adjInc').addEventListener('click', function() { val += 15; update(); });
   document.getElementById('adjDec').addEventListener('click', function() { val -= 15; update(); });
   document.getElementById('adjReset').addEventListener('click', function() { val = 0; update(); });
+
+  // where the allowed hours would end with this much added
+  var hours = document.getElementById('adjHours');
+  var move = document.getElementById('adjMove');
+  var T = {{ {'move': t('extra.preview_move'), 'now': t('extra.preview_now')} | tojson }};
+  function preview() {
+    var wanted = val;
+    if (wanted <= 0) { hours.classList.add('d-none'); return; }
+    fetch({{ url_for('extra_preview', profile_id=profile.id) | tojson }} + '?minutes=' + wanted)
+      .then(function(r) { return r.json(); })
+      .then(function(p) {
+        if (wanted !== val) return;   // the parent has clicked again since
+        if (!p.scheduled || !p.new_ends_at) { hours.classList.add('d-none'); return; }
+        var text = p.opens_now ? T.now : T.move;
+        document.getElementById('adjHoursText').textContent = text.replace('{from}', p.ends_at).replace('{to}', p.new_ends_at);
+        hours.classList.remove('d-none');
+      });
+  }
+  move.addEventListener('change', function() { document.getElementById('adjExtend').value = move.checked ? '1' : '0'; });
+  ['adjInc', 'adjDec', 'adjReset'].forEach(function(id) { document.getElementById(id).addEventListener('click', preview); });
 })();
 
 </script>

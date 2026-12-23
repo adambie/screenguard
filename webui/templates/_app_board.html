@@ -100,6 +100,7 @@
       'remove_limit': t('limit.remove'),
       'limit_hint': t('limit.hint'),
       'extra': t('limit.extra'),
+      'extra_adds_day': t('extra.group_adds_day'),
       'invalid': t('flash.app_limits_invalid'),
       'days': days(),
       'base': url_for('profile_detail', profile_id=profile.id) ~ '/apps/api',
@@ -323,6 +324,7 @@
         ex.append(b);
       }
       form.append(ex);
+      if (g.limits[S.weekday] > 0) form.append(el('div', 'sg-lhint', T.extra_adds_day));
     }
     const close = () => { openLimit = null; draft = null; };
     const send = days => act(`${T.base}/group/${g.id}/limits`, { days: Object.fromEntries(days.map((v, d) => [d, v.trim()])) }, { after: close });

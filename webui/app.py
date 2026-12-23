@@ -159,6 +159,15 @@ COMMON_TIMEZONES = [
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
+def time_requests(profile_id=None):
+    """Children's requests for more time that wait for an answer (#23)."""
+    r = api("GET", "/time-requests")
+    found = r.json().get("requests", []) if r is not None and r.ok else []
+    for q in found:
+        if q.get("group_id"):
+            q["group_label"] = group_name({"builtin": q.get("group_builtin"), "name": q.get("group_name")})
+    return [q for q in found if profile_id is None or q.get("profile_id") == profile_id]
+
 def api(method, path, **kwargs):
     token = session.get("token")
     headers = kwargs.pop("headers", {})
@@ -289,7 +298,8 @@ def dashboard():
     data = r.json() if r and r.ok else {"profiles": [], "pending_agents": 0}
     rq = api("GET", "/app-requests")
     app_requests = rq.json().get("requests", []) if rq and rq.ok else []
-    return render_template("dashboard.html", data=data, app_requests=app_requests)
+    return render_template("dashboard.html", data=data, app_requests=app_requests,
+                           time_requests=time_requests())
 
 
 # ── agents ────────────────────────────────────────────────────────────────────
@@ -508,7 +518,13 @@ def profile_detail(profile_id):
             'warn': warn,
         })
 
+    # computers whose agent can only do part of a parent pass (it says what it can)
+    needs_update_for_pass = sorted({a["agent_name"] for a in (status or {}).get("agents", [])
+                                    if not a.get("pass_supported")})
+
     return render_template("profile.html",
+                           time_requests=time_requests(profile_id),
+                           needs_update_for_pass=needs_update_for_pass,
                            profile=data["profile"],
                            schedules=data.get("schedules", []),
                            limits=data.get("daily_limits", []),
@@ -983,7 +999,8 @@ def update_limits(profile_id):
 @app.route("/profiles/<profile_id>/adjust", methods=["POST"])
 @require_login
 def add_adjustment(profile_id):
-    target = request.form.get("target_date") or str(date.today())
+    # no date: the server takes the day on the child's computer
+    target = request.form.get("target_date") or None
     minutes = request.form.get("minutes", "0")
     reason = request.form.get("reason", "").strip() or None
     try:
@@ -991,12 +1008,73 @@ def add_adjustment(profile_id):
     except ValueError:
         flash(t("flash.invalid_minutes"), "warning")
         return redirect(url_for("profile_detail", profile_id=profile_id))
-    r = api("POST", f"/profiles/{profile_id}/adjustments",
-            json={"target_date": target, "adjustment_minutes": minutes, "reason": reason})
-    flash(t("flash.adjustment_added") if (r and r.ok)
-          else t("flash.adjustment_failed", error=r.json() if r else 'no response'),
-          "success" if (r and r.ok) else "danger")
+    body = {"adjustment_minutes": minutes, "reason": reason,
+            # the preview's "move the allowed hours" box, ticked unless the parent unticked it
+            "extend_window": request.form.get("extend_window", "1") == "1"}
+    if target:
+        body["target_date"] = target
+    r = api("POST", f"/profiles/{profile_id}/adjustments", json=body)
+    if r and r.ok:
+        until = r.json().get("window_ends_at")
+        flash(t("flash.adjustment_added") + (" " + t("flash.allowed_until", time=until) if until else ""), "success")
+    else:
+        flash(t("flash.adjustment_failed", error=r.json() if r else 'no response'), "danger")
     return redirect(url_for("profile_detail", profile_id=profile_id))
+
+
+@app.route("/profiles/<profile_id>/extra-preview")
+@require_login
+def extra_preview(profile_id):
+    r = api("GET", f"/profiles/{profile_id}/extra-preview", params={"minutes": request.args.get("minutes", 0, type=int)})
+    return jsonify(r.json() if r is not None and r.ok else {"scheduled": False})
+
+
+# Parent pass (#43): no limits for a number of minutes of use, from now.
+@app.route("/profiles/<profile_id>/pass", methods=["POST"])
+@require_login
+def give_pass(profile_id):
+    minutes = request.form.get("minutes", type=int) or 0
+    r = api("POST", f"/profiles/{profile_id}/pass", json={"minutes": minutes}) if 0 < minutes <= 1440 else None
+    if r is not None and r.ok:
+        flash(t("flash.pass_given", n=minutes), "success")
+    else:
+        flash(t("flash.pass_failed"), "danger")
+    return redirect(url_for("profile_detail", profile_id=profile_id))
+
+
+@app.route("/profiles/<profile_id>/pass/end", methods=["POST"])
+@require_login
+def end_pass(profile_id):
+    r = api("DELETE", f"/profiles/{profile_id}/pass")
+    ok = r is not None and r.ok
+    flash(t("flash.pass_ended" if ok else "flash.pass_failed"), "success" if ok else "danger")
+    return redirect(url_for("profile_detail", profile_id=profile_id))
+
+
+@app.route("/time-requests/<request_id>/decide", methods=["POST"])
+@require_login
+def decide_time_request(request_id):
+    action = request.form.get("action", "")
+    body = {"action": action}
+    if action != "decline":
+        body["minutes"] = request.form.get("minutes", type=int)
+    r = api("POST", f"/time-requests/{request_id}/decide", json=body)
+    if r is not None and r.ok:
+        done = r.json()
+        if action == "decline":
+            flash(t("flash.request_declined"), "success")
+        elif action == "pass":
+            flash(t("flash.pass_given", n=done.get("minutes")), "success")
+        else:
+            until = done.get("window_ends_at")
+            flash(t("flash.request_added", n=done.get("minutes")) + (" " + t("flash.allowed_until", time=until) if until else ""), "success")
+    else:
+        code = _error_code(r) if r is not None else None
+        key = {"not_waiting": "flash.request_gone", "group_no_time": "flash.request_group_no_time"}.get(code, "flash.request_failed")
+        flash(t(key), "warning")
+    back = request.form.get("next", "")
+    # only back to a page of ours
+    return redirect(back if back.startswith("/") and not back.startswith("//") else url_for("dashboard"))
 
 
 @app.route("/profiles/<profile_id>/notify", methods=["POST"])

@@ -106,3 +106,42 @@ def test_every_language_has_the_new_texts():
         texts = json.loads(path.read_text(encoding="utf-8"))
         missing = [k for k in keys if not texts.get(k)]
         assert not missing, f"{path.name}: {missing}"
+
+
+# ── extra time, parent pass, requests (#23, #43) ─────────────────────────────
+
+@pytest.fixture
+def parent(client):
+    logged_in(client)
+    return client
+
+
+def test_extra_time_leaves_the_day_to_the_server_and_passes_the_hours_choice(calls, parent):
+    parent.post("/profiles/p1/adjust", data={"minutes": "30", "extend_window": "0"})
+    assert ("POST", "/profiles/p1/adjustments",
+            {"adjustment_minutes": 30, "reason": None, "extend_window": False}) in calls
+
+
+def test_pass_is_given_and_ended(calls, parent):
+    parent.post("/profiles/p1/pass", data={"minutes": "15"})
+    parent.post("/profiles/p1/pass/end")
+    parent.post("/profiles/p1/pass", data={"minutes": "0"})
+    assert [c for c in calls if c[1] == "/profiles/p1/pass"] == [
+        ("POST", "/profiles/p1/pass", {"minutes": 15}), ("DELETE", "/profiles/p1/pass", None)]
+
+
+def test_answering_a_request_returns_only_to_our_own_pages(calls, parent):
+    r = parent.post("/time-requests/r1/decide", data={"action": "extra", "minutes": "20", "next": "/profiles/p1"})
+    assert r.headers["Location"] == "/profiles/p1"
+    r = parent.post("/time-requests/r1/decide", data={"action": "decline", "next": "//example.com"})
+    assert r.headers["Location"] == "/dashboard"
+    assert ("POST", "/time-requests/r1/decide", {"action": "extra", "minutes": 20}) in calls
+    assert ("POST", "/time-requests/r1/decide", {"action": "decline"}) in calls
+
+
+def test_every_language_has_the_same_texts():
+    keys = {lang: set(webui._TRANSLATIONS[lang]) for lang in webui.SUPPORTED_LANGS}
+    new = {k for k in keys["en"] if k.split(".")[0] in ("pass", "extra", "requests")}
+    assert new
+    for lang, have in keys.items():
+        assert new <= have, lang

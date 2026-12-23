@@ -1,0 +1,22 @@
+{# Children's requests for more time (#23); `requests` and `back` come from the page. #}
+{% if time_requests %}
+<div class="alert alert-info mb-4" id="timeRequests">
+  <div class="fw-semibold mb-2">{{ t('requests.title') }}</div>
+  {% for r in time_requests %}
+  <form method="post" action="{{ url_for('decide_time_request', request_id=r.id) }}" class="d-flex flex-wrap align-items-center gap-2 mb-2">
+    <input type="hidden" name="next" value="{{ back }}">
+    <span class="me-1">
+      {% if r.group_id %}{{ t('requests.asks_group', child=r.profile_name, n=r.minutes, group=r.group_label) }}
+      {% else %}{{ t('requests.asks_computer', child=r.profile_name, n=r.minutes) }}{% endif %}
+    </span>
+    <div class="input-group input-group-sm" style="width:8.5rem">
+      <input type="number" class="form-control" name="minutes" value="{{ r.minutes }}" min="1" max="1440" required aria-label="{{ t('profile.min') }}">
+      <span class="input-group-text">{{ t('profile.min') }}</span>
+    </div>
+    <button class="btn btn-sm btn-primary py-0" name="action" value="extra">{{ t('requests.give') }}</button>
+    <button class="btn btn-sm btn-outline-primary py-0" name="action" value="pass" title="{{ t('pass.hint') }}">{{ t('requests.pass') }}</button>
+    <button class="btn btn-sm btn-outline-secondary py-0" name="action" value="decline" formnovalidate>{{ t('requests.decline') }}</button>
+  </form>
+  {% endfor %}
+</div>
+{% endif %}
