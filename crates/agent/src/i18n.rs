@@ -178,6 +178,15 @@ pub fn group_name(builtin: Option<&str>, name: &str, lang: &str) -> String {
             "hu" => "Eszközök",
             _ => "Tools",
         },
+        (Some("blocked"), "Blocked") => match lang {
+            "es" => "Bloqueadas",
+            "fr" => "Bloquées",
+            "de" => "Gesperrt",
+            "pt" => "Bloqueadas",
+            "pl" => "Zablokowane",
+            "hu" => "Tiltott",
+            _ => "Blocked",
+        },
         (Some("system"), "System") => match lang {
             "es" => "Sistema",
             "fr" => "Système",
@@ -411,5 +420,47 @@ mod save_body_tests {
         }
         assert_eq!(notif_warning_save_body("pl", 5), "Pozostało 5 minut czasu ekranu. Zapisz teraz grę lub pracę.");
         assert_eq!(notif_warning_save_body("pl", 1), "Pozostało 1 minuta czasu ekranu. Zapisz teraz grę lub pracę.");
+    }
+}
+
+/// An app on the parents' block list (the predefined Blocked group): never
+/// allowed, so no "today", and nothing about closing, as it never showed (#48).
+pub fn notif_app_block_list_title(lang: &str, app: &str) -> String {
+    match lang {
+        "es" => format!("{app} está bloqueada"),
+        "fr" => format!("{app} est bloquée"),
+        "de" => format!("{app} ist gesperrt"),
+        "pt" => format!("{app} está bloqueada"),
+        // "Aplikacja": the verb then agrees whatever the app's name
+        "pl" => format!("Aplikacja {app} jest zablokowana"),
+        "hu" => format!("{app} le van tiltva"),
+        _ => format!("{app} is blocked"),
+    }
+}
+
+pub fn notif_app_block_list_body(lang: &str) -> &'static str {
+    match lang {
+        "es" => "Tus padres han bloqueado esta app.",
+        "fr" => "Tes parents ont bloqué cette app.",
+        "de" => "Deine Eltern haben diese App gesperrt.",
+        "pt" => "Os teus pais bloquearam esta app.",
+        "pl" => "Rodzice zablokowali tę aplikację.",
+        "hu" => "A szüleid letiltották ezt az alkalmazást.",
+        _ => "Your parents blocked this app.",
+    }
+}
+
+#[cfg(test)]
+mod block_list_tests {
+    use super::*;
+
+    #[test]
+    fn block_list_wording() {
+        assert_eq!(notif_app_block_list_title("pl", "Firefox"), "Aplikacja Firefox jest zablokowana");
+        assert_eq!(notif_app_block_list_body("pl"), "Rodzice zablokowali tę aplikację.");
+        assert_eq!(notif_app_block_list_title("xx", "Firefox"), "Firefox is blocked");
+        assert_eq!(group_name(Some("blocked"), "Blocked", "pl"), "Zablokowane");
+        // renamed by a parent: kept as typed
+        assert_eq!(group_name(Some("blocked"), "Nie wolno", "pl"), "Nie wolno");
     }
 }

@@ -57,6 +57,9 @@ pub enum Reason {
     Limit,
     /// Its group is blocked today (0 minutes): close at once.
     Blocked,
+    /// It is in the predefined Blocked group, the parents' block list: never
+    /// allowed, not just today. Closed at once.
+    BlockList,
     /// New-app approval: not approved yet — close at once and ask the parents.
     NeedsApproval,
     /// New-app approval: a parent said no.
@@ -159,6 +162,8 @@ pub fn select(
                 app_name,
                 reason: if waiting_for_parents(approval.get(&p.uid), &id) {
                     Reason::Waiting
+                } else if gs.into_iter().flatten().any(|g| g.id == s.group_id && g.builtin.as_deref() == Some("blocked")) {
+                    Reason::BlockList
                 } else if s.blocked() {
                     Reason::Blocked
                 } else {
@@ -568,6 +573,21 @@ mod tests {
         // from a server that doesn't flag the group: asks, as before
         gs.get_mut(&1001).unwrap()[1] = tools(false);
         assert_eq!(r(&gs).len(), 3);
+    }
+
+    #[test]
+    fn the_predefined_blocked_group_is_a_block_list_not_a_day_off() {
+        let managed: HashSet<u32> = [1001].into();
+        let procs = [proc_(10, 1001, "desktop:supertux", "supertux2")];
+        let none = HashMap::new();
+        // a group with 0 minutes today
+        let (st, mut gs, names) = setup(0, 0);
+        assert_eq!(targets(&procs, &st, &gs, &none, &names, &managed)[0].reason, Reason::Blocked);
+        // the parents' block list
+        gs.get_mut(&1001).unwrap()[0].builtin = Some("blocked".into());
+        let t = targets(&procs, &st, &gs, &none, &names, &managed);
+        assert_eq!(t[0].reason, Reason::BlockList);
+        assert!(t[0].reason.immediate());
     }
 
     #[test]
