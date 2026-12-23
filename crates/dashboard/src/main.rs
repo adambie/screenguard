@@ -445,7 +445,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             let mut tick = tokio::time::interval(Duration::from_secs(3));
-            let mut probed = false;
             loop {
                 tokio::select! {
                     _ = tick.tick() => {}
@@ -455,13 +454,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Some(a) => fetch(a, uid).await,
                     None => None,
                 };
-                // the history only while a week is shown, plus once to learn the agent has it
-                let want = !probed || model.lock().unwrap().week_key.is_some();
+                // the history while a week is shown, and until the agent first answers
+                // (an older agent never does; one restarting answers later)
+                let want = {
+                    let m = model.lock().unwrap();
+                    !m.history_ok || m.week_key.is_some()
+                };
                 let history = match (&agent, want) {
                     (Some(a), true) => Some(a.history().await.ok().and_then(|j| serde_json::from_str::<UsageHistory>(&j).ok())),
                     _ => None,
                 };
-                probed = probed || agent.is_some();
                 let dark = system_prefers_dark(&session).await;
                 {
                     let mut m = model.lock().unwrap();
