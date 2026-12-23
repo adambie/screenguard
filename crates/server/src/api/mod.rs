@@ -492,7 +492,8 @@ mod tests {
         let (agent, au) = crate::app_usage::tests::agent_with_user(db, "laptop", 1001).await;
         crate::db::update_agent_user(db, au, Some(p), Some("managed")).await.unwrap();
         crate::db::replace_daily_limits(db, p, &(0..7).map(|d| (d, 120)).collect::<Vec<_>>()).await.unwrap();
-        let today = chrono::Local::now().date_naive().to_string();
+        // the child's day: the test agents are in UTC
+        let today = chrono::Utc::now().date_naive().to_string();
         crate::db::add_usage_seconds(db, au, &today, 30 * 60).await.unwrap();
         crate::db::create_adjustment(db, p, &today, 20, Some("extra"), None).await.unwrap();
         let status = |app: Router, tok: String| async move {

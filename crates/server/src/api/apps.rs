@@ -52,7 +52,8 @@ async fn not_blocked_group(state: &AppState, id: Uuid, group_id: &str) -> Result
 pub async fn board(State(state): State<Arc<AppState>>, Path(id): Path<Uuid>) -> ApiResult {
     profile(&state, id).await?;
     let db = &state.db;
-    let today = chrono::Local::now().date_naive();
+    // the child's day, like the limits themselves
+    let today: chrono::NaiveDate = crate::extra::today(db, id, chrono::Utc::now()).await.map_err(internal)?.date.parse().map_err(internal)?;
     let apps = app_usage::profile_catalog(db, id).await.map_err(internal)?;
     let groups = app_groups::list_groups(db, id).await.map_err(internal)?;
     let limits = app_groups::limits(db, &id.to_string()).await.map_err(internal)?;

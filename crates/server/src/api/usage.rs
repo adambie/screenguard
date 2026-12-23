@@ -87,7 +87,8 @@ pub async fn get_app_usage(
 
     let date = match q.date.as_deref() {
         Some(d) => d.parse::<chrono::NaiveDate>().map_err(|_| bad("date must be YYYY-MM-DD"))?,
-        None => Local::now().date_naive(),
+        // the child's day, like the limits themselves
+        None => extra::today(&state.db, id, chrono::Utc::now()).await.map_err(internal)?.date.parse().map_err(internal)?,
     };
     let range = q.range.as_deref().unwrap_or("day");
     let (from, to) = match range {
