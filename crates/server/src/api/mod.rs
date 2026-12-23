@@ -179,6 +179,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn version_tells_whether_a_newer_release_exists() {
+        let (app, state) = app_with_state().await;
+        let own = crate::release_check::SERVER_VERSION;
+        let version = || call(&app, Method::GET, "/version", None, None);
+
+        // nothing heard from GitHub yet
+        assert_eq!(version().await.1, json!({ "version": own, "latest": null, "update_available": false }));
+        *state.latest_agent_release.write().await = Some(own.into());
+        assert_eq!(version().await.1, json!({ "version": own, "latest": own, "update_available": false }));
+        *state.latest_agent_release.write().await = Some("999.0.0".into());
+        assert_eq!(version().await.1, json!({ "version": own, "latest": "999.0.0", "update_available": true }));
+    }
+
+    #[tokio::test]
+    async fn agents_say_which_one_updates_the_server() {
+        let (app, state) = app_with_state().await;
+        let tok = admin_token(&app).await;
+        let (here, _rx) = pending_agent(&state, "server-box", "ABCDEF").await;
+        let (there, _rx2) = pending_agent(&state, "kid-pc", "ABCDEF").await;
+        state.server_machine_id.set("server-box".into()).unwrap();
+
+        for (id, expected) in [(here, true), (there, false)] {
+            let (_, agent) = call(&app, Method::GET, &format!("/agents/{id}"), Some(&tok), None).await;
+            assert_eq!(agent["updates_server"], expected);
+        }
+        let (_, list) = call(&app, Method::GET, "/agents", Some(&tok), None).await;
+        let flags: Vec<bool> = list["agents"].as_array().unwrap().iter()
+            .map(|a| a["updates_server"].as_bool().unwrap()).collect();
+        assert_eq!(flags.iter().filter(|f| **f).count(), 1, "{list}");
+    }
+
+    #[tokio::test]
     async fn accept_requires_the_agents_pairing_code() {
         let (app, state) = app_with_state().await;
         let tok = admin_token(&app).await;

@@ -1,3 +1,4 @@
+use crate::release_check::{server_outdated, SERVER_VERSION};
 use axum::{extract::{Extension, State}, http::StatusCode, Json};
 use chrono::Utc;
 use jsonwebtoken::{encode, EncodingKey, Header};
@@ -38,9 +39,14 @@ pub struct Claims {
     pub tenant_id: String,  // "default" for homelab; cloud sets per-tenant value
 }
 
-pub async fn version() -> Json<serde_json::Value> {
+/// The server's version, the latest release it knows of (checked hourly, null
+/// until then) and whether that is newer than the server.
+pub async fn version(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let latest = state.latest_agent_release.read().await.clone();
     Json(serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": SERVER_VERSION,
+        "update_available": server_outdated(SERVER_VERSION, latest.as_deref()),
+        "latest": latest,
     }))
 }
 

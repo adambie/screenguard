@@ -16,6 +16,11 @@
 //! running both server and agent, the agent's update restarts the server too, and
 //! a record kept in memory would be forgotten each round.
 //!
+//! While the server itself is older than the latest release, agents are not
+//! asked (the installer only installs the latest one, which would put them ahead
+//! of their server); they are once it is updated. The exception is the agent on
+//! the server's own computer, whose update is what updates the server.
+//!
 //! Old agents are unaffected: the message has existed since 0.8.0, and older
 //! agents log it as unknown and carry on.
 
@@ -24,7 +29,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::db::{self, UpdateAttempt};
-use crate::release_check::is_older;
+use crate::release_check::{is_older, server_outdated, SERVER_VERSION};
 use crate::state::{AppState, DEFAULT_TENANT};
 
 /// How often the connected agents are checked.
@@ -56,6 +61,11 @@ pub fn should_update(
     !asked_recently
 }
 
+async fn on_server_machine(state: &AppState, agent_id: Uuid) -> bool {
+    matches!(db::get_agent_by_id(&state.db, agent_id).await,
+        Ok(Some(agent)) if state.updates_server(&agent.machine_id))
+}
+
 /// Sends the update to one connected agent if `should_update` says so. Returns
 /// whether it was sent.
 pub async fn maybe_update_agent(
@@ -77,6 +87,11 @@ pub async fn maybe_update_agent(
     let Some(latest) = state.latest_agent_release.read().await.clone() else {
         return false;
     };
+    // Nothing is recorded while held back: the agent is asked as soon as the
+    // server is current.
+    if server_outdated(SERVER_VERSION, Some(&latest)) && !on_server_machine(state, agent_id).await {
+        return false;
+    }
     let last = match db::get_update_attempt(&state.db, agent_id).await {
         Ok(a) => a,
         Err(e) => {
@@ -266,6 +281,48 @@ mod tests {
         *state.latest_agent_release.write().await = Some("0.10.31".into());
         sweep(&state).await;
         assert_eq!(rx.try_recv().unwrap().msg_type, MSG_UPDATE_AGENT);
+    }
+
+    /// The latest release is newer than this server, or is this server's own.
+    async fn latest(state: &AppState, release: &str) {
+        *state.latest_agent_release.write().await = Some(release.into());
+    }
+
+    #[tokio::test]
+    async fn an_outdated_server_holds_agents_back_until_it_is_updated() {
+        let state = AppState::new(db::open_in_memory().await, "secret".into(), 1);
+        db::set_auto_update_agents(&state.db, true).await.unwrap();
+        let (agent_id, mut rx) = connected_agent(&state).await;
+
+        latest(&state, "999.0.0").await;
+        assert!(!maybe_update_agent(&state, DEFAULT_TENANT, agent_id, Some("0.10.30")).await);
+        sweep(&state).await;
+        assert!(rx.try_recv().is_err());
+        assert!(db::get_update_attempt(&state.db, agent_id).await.unwrap().is_none());
+
+        // the server has been updated: the next pass asks the agent
+        latest(&state, SERVER_VERSION).await;
+        sweep(&state).await;
+        assert_eq!(rx.try_recv().unwrap().msg_type, MSG_UPDATE_AGENT);
+    }
+
+    #[tokio::test]
+    async fn the_agent_on_the_servers_computer_is_not_held_back() {
+        let state = AppState::new(db::open_in_memory().await, "secret".into(), 1);
+        db::set_auto_update_agents(&state.db, true).await.unwrap();
+        latest(&state, "999.0.0").await;
+        let (agent_id, mut rx) = connected_agent(&state).await;
+
+        // this agent's computer is the server's
+        state.server_machine_id.set("m1".into()).unwrap();
+        assert!(maybe_update_agent(&state, DEFAULT_TENANT, agent_id, Some("0.10.30")).await);
+        assert_eq!(rx.try_recv().unwrap().msg_type, MSG_UPDATE_AGENT);
+
+        // the same agent with the server elsewhere: held back
+        let elsewhere = AppState::new(state.db.clone(), "secret".into(), 1);
+        elsewhere.server_machine_id.set("another".into()).unwrap();
+        latest(&elsewhere, "999.0.0").await;
+        assert!(!maybe_update_agent(&elsewhere, DEFAULT_TENANT, agent_id, Some("0.10.29")).await);
     }
 
     #[tokio::test]

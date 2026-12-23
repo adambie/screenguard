@@ -4,6 +4,16 @@ use tokio::time::{interval, Duration};
 
 pub type LatestRelease = Arc<RwLock<Option<String>>>;
 
+/// The version this server was built as. Releases give the server, the agent and
+/// the web UI one number (the git tag).
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Whether a release newer than `server` exists. An unknown or unreadable
+/// version counts as no: a server that can't reach GitHub stays quiet.
+pub fn server_outdated(server: &str, latest: Option<&str>) -> bool {
+    matches!((parse_semver(server), latest.and_then(parse_semver)), (Some(s), Some(l)) if s < l)
+}
+
 pub fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
     let mut p = v.split('.');
     Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?, p.next()?.parse().ok()?))
@@ -55,11 +65,33 @@ pub fn spawn_updater(repo: &'static str, cache: LatestRelease) {
             ticker.tick().await;
             match fetch_latest(repo).await {
                 Some(v) => {
-                    tracing::info!("Latest agent release on GitHub: v{v}");
+                    tracing::info!("Latest release on GitHub: v{v}");
+                    if server_outdated(SERVER_VERSION, Some(&v)) {
+                        tracing::warn!(
+                            "This server (v{SERVER_VERSION}) is older than v{v}: update it. \
+                             Automatic agent updates on other computers wait until then"
+                        );
+                    }
                     *cache.write().await = Some(v);
                 }
                 None => tracing::warn!("Could not fetch latest release from GitHub"),
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outdated_only_when_a_newer_release_is_known() {
+        assert!(server_outdated("0.10.35", Some("0.10.36")));
+        assert!(server_outdated("0.10.35", Some("0.11.0")));
+        assert!(server_outdated("0.9.9", Some("0.10.0")), "compared as numbers, not text");
+        assert!(!server_outdated("0.10.35", Some("0.10.35")));
+        assert!(!server_outdated("0.10.36", Some("0.10.35")), "a build ahead of the release");
+        assert!(!server_outdated("0.10.35", None));
+        assert!(!server_outdated("0.10.35", Some("nightly")));
+    }
 }
