@@ -60,6 +60,16 @@ In both modes **Lock** on the profile page zeroes the remaining time for today.
 
 Time windows are entered in the installation's time zone (Settings → Timezone) and converted to each computer's time zone.
 
+## Extra time, parent pass, requests
+
+**Extra time** adds to today's allowance. If the child has allowed hours and they would cut the extra time off, today's end moves later (never past midnight); after the hours are over it opens the computer from now, and before they begin it lengthens them. The profile page shows the new end before you apply it and lets you keep the old one. The weekly hours are not changed, and taking time back shortens the added hours again. Extra time for an app group also adds to the day; extra day time leaves groups as they are.
+
+A **parent pass** lifts the daily limit, the allowed hours, a parent's lock, app-group limits and new-app approval for a number of minutes, starting now. It counts down only while the computer is in use, so it waits while the computer is off, asleep or locked. A second pass adds to the running one, and nothing used during a pass counts against the day. Restricted sites and apps in **Blocked** stay blocked. Pressing **Lock** ends the pass.
+
+A child can **ask for more time**, on the computer or for one app group. The request appears on the dashboard and the profile page, where you add time (the same amount or another), give a pass, or say no. One request waits at a time. (The agent offers this over D-Bus, `RequestTime` and `Extra` on `org.screenguard.Agent1`; the child's window doesn't have the button yet.)
+
+All of this ends at midnight on the child's computer. Older agents unlock for a pass but keep app limits until updated; the profile page says which computers that is.
+
 ## What the child sees
 
 The tray icon is ScreenGuard's padlock: blue with a bar for the share of today's time left, amber at 15 minutes or less, red with the number of minutes in the last 9, red when locked, green on a day without a limit, grey when the agent can't be reached. Where the panel can show text (GNOME with AppIndicator, XFCE, Cinnamon, MATE) the countdown is next to it; the tooltip also lists app groups with a limit.
