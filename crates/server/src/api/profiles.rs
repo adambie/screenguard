@@ -110,9 +110,10 @@ pub async fn unlock_profile(
     Ok(Json(serde_json::json!({ "unlocked": was_locked })))
 }
 
+/// The adjustment that takes away exactly what is left today. Earlier extra time
+/// or deductions are part of `remaining` already.
 fn lock_now_adjustment(limit: i32, adjustments: i32, used_minutes: i32) -> i32 {
-    let remaining = (limit + adjustments - used_minutes).max(0);
-    -remaining - adjustments
+    -(limit + adjustments - used_minutes).max(0)
 }
 
 pub async fn patch_profile(
@@ -496,15 +497,14 @@ mod tests {
     }
 
     #[test]
-    fn lock_now_zeroes_allowance_for_both_lock_modes() {
-        let limit = 120;
-        let adjustments = 20;
-        let used = 30;
-
-        for _preserve_tasks_on_lock in [false, true] {
-            let added_adjustment = lock_now_adjustment(limit, adjustments, used);
-            let remaining = (limit + adjustments + added_adjustment - used).max(0);
-            assert_eq!(remaining, 0);
+    fn lock_now_takes_exactly_what_is_left() {
+        let (limit, used) = (120, 30);
+        for earlier in [0, 20, -20] {
+            let total = earlier + lock_now_adjustment(limit, earlier, used);
+            assert_eq!(limit + total - used, 0, "nothing left after {earlier}");
+            assert_eq!(limit + total + 30 - used, 30, "a later +30 gives 30 after {earlier}");
         }
+        // already over the limit: nothing to take, and nothing is given back
+        assert_eq!(lock_now_adjustment(limit, -100, used), 0);
     }
 }
