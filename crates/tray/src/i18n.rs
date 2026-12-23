@@ -94,3 +94,29 @@ pub fn menu_open_dashboard(lang: &str) -> &'static str {
         _    => "Show my time",
     }
 }
+
+/// Text beside the icon when locked (#48).
+pub fn label_locked(lang: &str) -> &'static str {
+    match lang {
+        "pl" => "Zablokowane",
+        "hu" => "Zárolva",
+        "de" => "Gesperrt",
+        "es" => "Bloqueado",
+        "fr" => "Verrouillé",
+        "pt" => "Bloqueado",
+        _    => "Locked",
+    }
+}
+
+/// Text beside the icon when today has no limit.
+pub fn label_unlimited(lang: &str) -> &'static str {
+    match lang {
+        "pl" => "Bez limitu",
+        "hu" => "Korlátlan",
+        "de" => "Unbegrenzt",
+        "es" => "Sin límite",
+        "fr" => "Illimité",
+        "pt" => "Sem limite",
+        _    => "Unlimited",
+    }
+}
