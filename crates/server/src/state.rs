@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
@@ -54,6 +55,9 @@ pub struct AppState {
     pub log_requests: Arc<RwLock<HashMap<TenantKey<Uuid>, oneshot::Sender<Vec<String>>>>>,
     /// Latest Rust release version fetched from GitHub (e.g. "0.9.8").
     pub latest_agent_release: LatestRelease,
+    /// Machine id of the agent whose update also updates this server (see
+    /// `this_machine`); unset on Docker and other separate servers.
+    pub server_machine_id: OnceLock<String>,
 }
 
 impl AppState {
@@ -66,7 +70,13 @@ impl AppState {
             pending: Arc::new(RwLock::new(HashMap::new())),
             log_requests: Arc::new(RwLock::new(HashMap::new())),
             latest_agent_release: Arc::new(RwLock::new(None)),
+            server_machine_id: OnceLock::new(),
         })
+    }
+
+    /// Whether updating the agent with this machine id updates the server too.
+    pub fn updates_server(&self, machine_id: &str) -> bool {
+        self.server_machine_id.get().is_some_and(|id| id == machine_id)
     }
 
     pub async fn add_online(&self, tenant_id: &str, machine_id: String, handle: AgentHandle) {

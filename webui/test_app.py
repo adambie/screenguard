@@ -100,12 +100,78 @@ def test_every_language_has_the_new_texts():
     keys = [
         "login.updates_label", "login.updates_auto", "login.updates_manual", "login.updates_hint",
         "settings.card_updates", "settings.auto_update", "settings.auto_update_hint",
+        "settings.server_version", "update.available", "update.agents_wait", "update.how",
+        "agent.confirm_update_server_old",
     ]
     folder = pathlib.Path(__file__).parent / "translations"
     for path in sorted(folder.glob("*.json")):
         texts = json.loads(path.read_text(encoding="utf-8"))
         missing = [k for k in keys if not texts.get(k)]
         assert not missing, f"{path.name}: {missing}"
+
+
+# ── the server upgrade notice ────────────────────────────────────────────────
+
+def server(monkeypatch, latest="0.10.36", outdated=True, auto_update=False, updates_server=False):
+    """A server at 0.10.35 that knows of `latest`, with one outdated agent."""
+    replies = {
+        "/version": {"version": "0.10.35", "latest": latest, "update_available": outdated},
+        "/settings": {"timezone": "UTC", "auto_update_agents": auto_update},
+        "/agents/a1": {"id": "a1", "hostname": "kid-pc", "status": "paired", "online": True,
+                       "agent_version": "0.10.30", "upgradeable": True, "updates_server": updates_server},
+    }
+    monkeypatch.setattr(webui, "api", lambda method, path, **kw: FakeResponse(200, replies.get(path, {})))
+
+
+def page(client, path):
+    logged_in(client)
+    return client.get(path).get_data(as_text=True)
+
+
+@pytest.mark.parametrize("path", ["/agents", "/settings", "/dashboard"])
+def test_every_page_tells_the_admin_about_a_newer_server(client, monkeypatch, path):
+    server(monkeypatch)
+    html = page(client, path)
+    assert 'id="sg-server-update"' in html
+    assert "ScreenGuard 0.10.36 is available. This server runs 0.10.35." in html
+    assert webui.UPDATE_DOCS_URL in html
+    assert "Agent updates on other computers wait" not in html  # auto-update is off
+
+
+def test_the_notice_says_that_automatic_updates_wait(client, monkeypatch):
+    server(monkeypatch, auto_update=True)
+    assert "Agent updates on other computers wait" in page(client, "/agents")
+
+
+def test_a_current_server_shows_only_its_version(client, monkeypatch):
+    server(monkeypatch, latest="0.10.35", outdated=False)
+    html = page(client, "/settings")
+    assert 'id="sg-server-update"' not in html
+    assert "Server version: <strong>0.10.35</strong>" in html
+    assert "is available" not in html
+
+
+def test_an_older_server_without_the_fields_shows_no_notice(client, monkeypatch):
+    monkeypatch.setattr(webui, "api", lambda method, path, **kw:
+                        FakeResponse(200, {"version": "0.10.35"} if path == "/version" else {}))
+    assert 'id="sg-server-update"' not in page(client, "/agents")
+
+
+def test_no_notice_before_logging_in(client, monkeypatch):
+    server(monkeypatch)
+    assert 'id="sg-server-update"' not in client.get("/login").get_data(as_text=True)
+
+
+@pytest.mark.parametrize("outdated,updates_server,warns", [
+    (True, False, True),
+    (True, True, False),   # updating this one updates the server too
+    (False, False, False),
+])
+def test_the_update_button_warns_when_the_agent_would_get_ahead(client, monkeypatch, outdated, updates_server, warns):
+    server(monkeypatch, outdated=outdated, updates_server=updates_server)
+    html = page(client, "/agents/a1")
+    assert "Update agent</button>" in html
+    assert ("would end up newer than the server" in html) == warns
 
 
 # ── extra time, parent pass, requests (#23, #43) ─────────────────────────────

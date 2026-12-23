@@ -51,6 +51,15 @@
           <p class="text-secondary mb-3" style="font-size:12px">{{ t('settings.auto_update_hint') }}</p>
           <button type="submit" class="btn btn-primary">{{ t('settings.btn_save') }}</button>
         </form>
+        {% if server_release and server_release.version %}
+        <p class="mt-3 mb-0 text-secondary" style="font-size:12px" id="server-version">
+          {{ t('settings.server_version') }}: <strong>{{ server_release.version }}</strong>
+          {% if server_release.update_available %}
+            <br>{{ t('update.available', latest=server_release.latest, version=server_release.version) }}
+            <a href="{{ update_docs_url }}" target="_blank" rel="noopener">{{ t('update.how') }}</a>
+          {% endif %}
+        </p>
+        {% endif %}
       </div>
     </div>
   </div>

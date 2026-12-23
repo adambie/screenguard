@@ -28,6 +28,8 @@ pub struct AgentResponse {
     /// The code itself is never returned: the admin reads it from the agent.
     pub pairing_requested: bool,
     pub upgradeable: bool,
+    /// Updating this agent also updates the server: it runs on the server's computer.
+    pub updates_server: bool,
     pub web_filter_available: Option<bool>,
     /// Agent reports per-app usage (#27); `None` before it first connected.
     pub app_usage_available: Option<bool>,
@@ -52,6 +54,7 @@ pub async fn list_agents(
         let upgradeable = a.agent_version.as_deref()
             .zip(latest.as_deref())
             .map_or(false, |(agent_v, latest_v)| release_check::is_older(agent_v, latest_v));
+        let updates_server = state.updates_server(&a.machine_id);
         result.push(AgentResponse {
             online: online.values().any(|h| h.agent_id == a.id),
             id: a.id,
@@ -65,6 +68,7 @@ pub async fn list_agents(
             user_count,
             pairing_requested,
             upgradeable,
+            updates_server,
             web_filter_available: a.web_filter_available,
             app_usage_available: a.app_usage_available,
             capabilities: a.capabilities,
@@ -86,12 +90,13 @@ pub async fn get_agent(
     let upgradeable = a.agent_version.as_deref()
         .zip(latest.as_deref())
         .map_or(false, |(agent_v, latest_v)| release_check::is_older(agent_v, latest_v));
+    let updates_server = state.updates_server(&a.machine_id);
     Ok(Json(serde_json::json!(AgentResponse {
         online: online.values().any(|h| h.agent_id == a.id),
         id: a.id, machine_id: a.machine_id, display_name: a.display_name,
         hostname: a.hostname, timezone: a.timezone, status: a.status,
         last_seen_at: a.last_seen_at, agent_version: a.agent_version,
-        user_count, pairing_requested, upgradeable,
+        user_count, pairing_requested, upgradeable, updates_server,
         web_filter_available: a.web_filter_available,
         app_usage_available: a.app_usage_available,
         capabilities: a.capabilities,

@@ -8,6 +8,7 @@ pub mod db;
 pub mod extra;
 pub mod notices;
 pub mod release_check;
+pub mod this_machine;
 pub mod remaining;
 pub mod state;
 pub mod ws;
@@ -51,6 +52,10 @@ pub async fn run() -> Result<()> {
         .route("/ws", get(ws_handler))
         .with_state(state.clone());
     let app = ws_router.merge(api::router(state.clone()));
+
+    if let Some(id) = this_machine::updatable_machine_id() {
+        let _ = state.server_machine_id.set(id);
+    }
 
     let github_repo: &'static str = cfg.github_repo.leak();
     release_check::spawn_updater(github_repo, state.latest_agent_release.clone());

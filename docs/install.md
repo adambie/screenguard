@@ -3,6 +3,7 @@
 The [README](../README.md#getting-started) covers the basic setup: one server, one or more children's computers on the same network. This page has the other options and the configuration reference.
 
 - [Installer options](#installer-options) — update, uninstall
+- [Updating the server](#updating-the-server) — the notice in the web UI
 - [Running the server in Docker](#running-the-server-in-docker) — SQLite or Postgres
 - [Firewall](#firewall)
 - [Configuration](#configuration) — `server.toml`, `agent.toml`, environment variables
@@ -42,6 +43,15 @@ curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/insta
 ```bash
 curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash -s -- --uninstall
 ```
+
+## Updating the server
+
+The server looks for new releases on GitHub once an hour. When there is a newer one, the web UI says so at the top of every page, and the server's version is shown under Settings.
+
+- **Installed with `install.sh`:** run the installer with `--update` (above) on the server's computer.
+- **Docker:** `docker compose pull && docker compose up -d` (see [Updating](#updating)).
+
+Until the server is updated, automatic agent updates on other computers wait, so that agents don't get ahead of their server. They carry on by themselves afterwards. The agent on the server's own computer (`install.sh` installs) is not held back, because updating it updates the server. **Update agent** still works, and warns first. A fresh install or a manual `--update` on a child's computer always gets the latest release.
 
 ## Running the server in Docker
 

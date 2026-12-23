@@ -30,7 +30,11 @@
     {% else %}
       {% if agent.online and agent.upgradeable %}
       <form method="post" action="{{ url_for('update_agent', agent_id=agent.id) }}"
+            {% if server_release and server_release.update_available and not agent.updates_server %}
+            onsubmit='return confirm({{ t("agent.confirm_update_server_old", latest=server_release.latest, version=server_release.version) | tojson }})'>
+            {% else %}
             onsubmit='return confirm({{ t("agent.confirm_update") | tojson }})'>
+            {% endif %}
         <button class="btn btn-warning">{{ t('agent.btn_update') }}</button>
       </form>
       {% endif %}

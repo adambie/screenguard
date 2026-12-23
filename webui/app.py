@@ -214,6 +214,24 @@ def require_login(f):
     return wrapper
 
 
+# ── server updates ─────────────────────────────────────────────────────────────
+
+UPDATE_DOCS_URL = "https://github.com/adambie/screenguard/blob/main/docs/install.md#updating-the-server"
+
+@app.context_processor
+def server_release():
+    """For a logged-in admin: the server's version and whether a newer release
+    exists, for the notice on every page."""
+    if "token" not in session:
+        return {}
+    r = api("GET", "/version")
+    release = dict(r.json()) if r is not None and r.ok else {}
+    if release.get("update_available"):
+        s = api("GET", "/settings")
+        release["agents_wait"] = bool(s is not None and s.ok and s.json().get("auto_update_agents"))
+    return {"server_release": release, "update_docs_url": UPDATE_DOCS_URL}
+
+
 # ── auth ──────────────────────────────────────────────────────────────────────
 
 @app.route("/sw.js")

@@ -374,6 +374,25 @@
 {% endif %}
 
 <div class="container-xl py-4 pb-5">
+  {% if server_release and server_release.update_available %}
+    <div class="alert alert-info alert-dismissible mb-3" role="alert" id="sg-server-update"
+         data-release="{{ server_release.latest }}">
+      <strong>{{ t('update.available', latest=server_release.latest, version=server_release.version) }}</strong>
+      {% if server_release.agents_wait %}<div>{{ t('update.agents_wait') }}</div>{% endif %}
+      <a class="alert-link" href="{{ update_docs_url }}" target="_blank" rel="noopener">{{ t('update.how') }}</a>
+      <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+    </div>
+    <script>
+      // Closed for this release; the next one shows it again.
+      (function(){
+        var box = document.getElementById('sg-server-update');
+        if (localStorage.getItem('sg-update-dismissed') === box.dataset.release) { box.remove(); return; }
+        box.querySelector('.btn-close').addEventListener('click', function(){
+          localStorage.setItem('sg-update-dismissed', box.dataset.release);
+        });
+      })();
+    </script>
+  {% endif %}
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% for cat, msg in messages %}
       <div class="alert alert-{{ cat }} alert-dismissible fade show mb-3" role="alert">
