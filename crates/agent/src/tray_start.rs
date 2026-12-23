@@ -85,7 +85,10 @@ async fn start_tray(tray: &Path, uid: u32, env: &BTreeMap<String, String>) -> an
     for (k, v) in env {
         cmd.arg(format!("--setenv={k}={v}"));
     }
+    // mid-session, not a login: the tray then skips "open the window at login" (#48).
+    // Trays before #48 ignore arguments.
     cmd.arg(tray)
+        .arg("--started-by-agent")
         .env_clear()
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{uid}/bus"))
         .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))

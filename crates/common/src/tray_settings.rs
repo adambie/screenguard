@@ -19,6 +19,8 @@ pub struct TraySettings {
     pub groups: Vec<String>,
     /// With `Chosen`: app ids, in the order shown.
     pub apps: Vec<String>,
+    /// Names of the chosen apps, so one not used yet today still shows.
+    pub app_names: std::collections::BTreeMap<String, String>,
     /// Countdown text next to the tray icon, where the panel can show text.
     pub show_label: bool,
     /// The tray opens the dashboard when the session starts.
@@ -33,6 +35,7 @@ impl Default for TraySettings {
             show_total: true,
             groups: Vec::new(),
             apps: Vec::new(),
+            app_names: Default::default(),
             show_label: true,
             open_at_login: false,
             theme: Theme::System,
@@ -95,6 +98,12 @@ impl TraySettings {
     }
 }
 
+/// A chosen app with no time today: 0 minutes, under the name saved when it was ticked.
+pub fn unused_app(settings: &TraySettings, id: &str) -> AppUsageView {
+    let name = settings.app_names.get(id).cloned().unwrap_or_else(|| id.split_once(':').map_or(id, |(_, n)| n).to_string());
+    AppUsageView { id: id.to_string(), name, used_seconds: 0, group_id: None }
+}
+
 /// The predefined `blocked` group is a block list (0 minutes every day), not a
 /// daily limit: Automatic leaves it out, the child can still choose it.
 pub fn is_block_list(g: &GroupUsageView) -> bool {
@@ -111,8 +120,8 @@ pub enum Counter {
 
 /// The counters to show, in order. Automatic: the total, then every group with a
 /// limit today (blocked ones too, so the child sees why a game won't open).
-/// Chosen: what was ticked that still exists today; a ticked app not used today
-/// shows with 0 minutes, once the agent has told its name.
+/// Chosen: what was ticked; a group that no longer exists is left out, an app
+/// not used yet today shows with 0 minutes.
 pub fn visible_counters(settings: &TraySettings, usage: &ChildUsage) -> Vec<Counter> {
     let mut out = Vec::new();
     match settings.counters {
@@ -130,9 +139,10 @@ pub fn visible_counters(settings: &TraySettings, usage: &ChildUsage) -> Vec<Coun
                 }
             }
             for id in &settings.apps {
-                if let Some(a) = usage.apps.iter().find(|a| &a.id == id) {
-                    out.push(Counter::App(a.clone()));
-                }
+                out.push(Counter::App(match usage.apps.iter().find(|a| &a.id == id) {
+                    Some(a) => a.clone(),
+                    None => unused_app(settings, id),
+                }));
             }
         }
     }
@@ -184,7 +194,12 @@ mod tests {
                 Counter::App(a) => a.id.clone(),
             })
             .collect();
-        assert_eq!(ids, ["school", "games", "desktop:mc"]);
+        assert_eq!(ids, ["school", "games", "desktop:mc", "desktop:unused"]);
+        // an app not used today keeps showing, under its saved name
+        let mut s = s;
+        s.app_names.insert("desktop:unused".into(), "Unused App".into());
+        let c = visible_counters(&s, &usage());
+        assert!(matches!(&c[3], Counter::App(a) if a.name == "Unused App" && a.used_seconds == 0));
     }
 
     #[test]
