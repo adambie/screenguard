@@ -170,6 +170,14 @@ component Option inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { toggled(radio ? true : !checked); }
     }
+    // keyboard focus: a ring round the whole row
+    Rectangle {
+        x: -6px;
+        width: parent.width + 12px;
+        border-radius: 6px;
+        border-width: fs.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+    }
     HorizontalLayout {
         spacing: 10px;
         alignment: stretch;
@@ -180,10 +188,8 @@ component Option inherits Rectangle {
                 height: 18px;
                 border-radius: radio ? 9px : 4px;
                 border-width: checked ? 0px : 1.5px;
-                border-color: fs.has-focus ? Theme.accent : Theme.muted;
+                border-color: Theme.muted;
                 background: checked ? Theme.accent : Theme.card;
-                drop-shadow-blur: fs.has-focus ? 4px : 0px;
-                drop-shadow-color: Theme.accent;
                 if checked && radio: Rectangle {
                     width: 8px;
                     height: 8px;
@@ -375,7 +381,7 @@ component HeroCard inherits Card {
                 color: hero.tone == 3 ? Theme.danger-text : Theme.text;
                 wrap: word-wrap;
             }
-            Text { text: hero.used; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
+            if hero.used != "": Text { text: hero.used; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
             if hero.window != "": Text { text: hero.window; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
         }
     }
