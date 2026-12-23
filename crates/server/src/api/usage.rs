@@ -1,3 +1,4 @@
+use crate::extra;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -165,16 +166,11 @@ pub async fn get_status(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let profile = db::get_profile(&state.db, id).await.map_err(internal)?.ok_or_else(not_found)?;
 
-    let today = Local::now().date_naive();
-    let today_str = today.to_string();
-    let dow = today.weekday().num_days_from_monday() as u8;
-    let used_secs = db::get_used_seconds_for_profile_today(&state.db, id, &today_str).await.map_err(internal)?;
-    let limits = db::get_daily_limits(&state.db, id).await.map_err(internal)?;
-    let adj = db::sum_adjustments_for_date(&state.db, id, &today_str).await.map_err(internal)?;
-    let limit_min = limits.iter().find(|l| l.day_of_week == dow).map(|l| l.allowed_minutes);
-    let used_min = (used_secs / 60) as i32;
-    let effective_limit = limit_min.unwrap_or(1440);
-    let remaining = (effective_limit + adj - used_min).max(0);
+    // the day on the child's computer
+    let day = extra::today(&state.db, id, chrono::Utc::now()).await.map_err(internal)?;
+    let today_str = day.date.clone();
+    let dow = db::weekday_for_date(&today_str);
+    let remaining = day.day_remaining();
 
     // Per-agent breakdown.
     let agent_users = db::get_agent_users_for_profile(&state.db, id).await.map_err(internal)?;
@@ -190,6 +186,8 @@ pub async fn get_status(
             .map(|(_, _, _, s)| s)
             .sum();
         agents_out.push(serde_json::json!({
+            // older agents unlock for a pass but keep app limits
+            "pass_supported": agent.capabilities.iter().any(|c| c == "pass"),
             "agent_id": au.agent_id,
             "agent_name": agent.display_name,
             "local_username": au.local_username,
@@ -199,8 +197,13 @@ pub async fn get_status(
         }));
     }
 
-    let parent_lock = db::active_parent_lock(&state.db, id, chrono::Utc::now().timestamp()).await.map_err(internal)?;
-    let enforce = if remaining <= 0 || parent_lock.is_some() { "lock" } else { "allow" };
+    let parent_lock = day.parent_lock;
+    let pass = (day.pass_remaining_seconds > 0).then_some(day.pass_remaining_seconds);
+    let enforce = if pass.is_none() && day.normal().1 { "lock" } else { "allow" };
+    let window = day.scheduled.then(|| {
+        let ends = day.open_until().map(|t| day.time_of(t).format("%H:%M").to_string());
+        serde_json::json!({ "open": ends.is_some(), "ends_at": ends, "extended": !day.extensions.is_empty() })
+    });
 
     Ok(Json(serde_json::json!({
         "profile": {
@@ -209,14 +212,18 @@ pub async fn get_status(
             "today": {
                 "date": today_str,
                 "day_of_week": dow,
-                "limit_minutes": limit_min,
-                "used_minutes": used_min,
-                "adjustments_minutes": adj,
+                "limit_minutes": day.limit_minutes,
+                "used_minutes": day.used_minutes,
+                "adjustments_minutes": day.adjustments_minutes,
                 "remaining_minutes": remaining,
                 "enforce": enforce,
                 // #28: set while a parent's lock is in force; `until` null = until unlocked.
                 // Always an explicit object (never `{}`, which templates treat as false).
                 "parent_lock": parent_lock.map(|l| serde_json::json!({ "until": l.until })),
+                // #43: set while a parent pass is running
+                "pass": pass.map(|s| serde_json::json!({ "remaining_seconds": s })),
+                // allowed hours; null when the child has none
+                "window": window,
             },
             "agents": agents_out,
         }
@@ -227,25 +234,19 @@ pub async fn dashboard(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let profiles = db::list_profiles(&state.db).await.map_err(internal)?;
-    let today = Local::now().date_naive();
-    let today_str = today.to_string();
-    let dow = today.weekday().num_days_from_monday() as u8;
     let pending = db::pending_agent_count(&state.db).await.map_err(internal)?;
     let online = state.online.read().await;
 
-    let now = chrono::Utc::now().timestamp();
     let mut out = Vec::new();
     for p in &profiles {
-        let used_secs = db::get_used_seconds_for_profile_today(&state.db, p.id, &today_str)
-            .await.map_err(internal)?;
-        let limits = db::get_daily_limits(&state.db, p.id).await.map_err(internal)?;
-        let adj = db::sum_adjustments_for_date(&state.db, p.id, &today_str).await.map_err(internal)?;
-        let limit_min = limits.iter().find(|l| l.day_of_week == dow).map(|l| l.allowed_minutes);
-        let used_min = (used_secs / 60) as i32;
-        let remaining = limit_min.map(|l| (l + adj - used_min).max(0));
+        let day = extra::today(&state.db, p.id, chrono::Utc::now()).await.map_err(internal)?;
+        let limit_min = day.limit_minutes;
+        let used_min = day.used_minutes;
+        let remaining = limit_min.map(|_| day.day_remaining());
         // #28: a parent's lock locks regardless of time, same as /status
-        let parent_lock = db::active_parent_lock(&state.db, p.id, now).await.map_err(internal)?;
-        let enforce = if remaining.map(|r| r <= 0).unwrap_or(false) || parent_lock.is_some() { "lock" } else { "allow" };
+        let parent_lock = day.parent_lock;
+        let pass = (day.pass_remaining_seconds > 0).then_some(day.pass_remaining_seconds);
+        let enforce = if pass.is_none() && day.normal().1 { "lock" } else { "allow" };
 
         let agent_users = db::get_agent_users_for_profile(&state.db, p.id).await.map_err(internal)?;
         let agents_total = agent_users.iter().map(|u| u.agent_id).collect::<std::collections::HashSet<_>>().len();
@@ -264,6 +265,7 @@ pub async fn dashboard(
             "used_minutes": used_min,
             "enforce": enforce,
             "parent_lock": parent_lock.map(|l| serde_json::json!({ "until": l.until })),
+            "pass": pass.map(|s| serde_json::json!({ "remaining_seconds": s })),
             "agents_online": agents_online,
             "agents_total": agents_total,
         }));

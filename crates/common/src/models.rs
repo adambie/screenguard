@@ -42,6 +42,10 @@ pub struct UserConfig {
     /// servers, ignored by older agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_lock: Option<ParentLock>,
+    /// Today's allowed hours added by a parent on top of `schedules`, so they
+    /// hold offline too. Ignored by older agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_windows: Vec<crate::windows::TimeSpan>,
 }
 
 /// A lock set by a parent (#28), independent of time: the user stays locked
@@ -103,6 +107,10 @@ fn is_zero(v: &i32) -> bool {
     *v == 0
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 fn default_lang() -> String { "en".to_string() }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,6 +137,10 @@ pub struct UsageEntry {
     pub local_uid: u32,
     pub date: NaiveDate,
     pub used_seconds: u64,
+    /// How much of `used_seconds` passed under a parent pass (not counted
+    /// against the day).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub pass_seconds: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +157,29 @@ pub struct RemainingEntry {
     /// agent adds its own live count and checks the limit itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_usage_elsewhere: Vec<GroupUsage>,
+    /// Time left of a parent pass: no limits, nothing counted. `None` = no pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_remaining_seconds: Option<u64>,
+    /// Today's latest request for more time from this child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_request: Option<TimeRequestState>,
+}
+
+/// A child's request for more time, as the parent left it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRequestState {
+    pub id: String,
+    pub minutes: u32,
+    /// `None` = time on the computer, else an app group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// `pending` / `approved` / `declined`.
+    pub status: String,
+    /// How it was approved: `extra` time or a `pass`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

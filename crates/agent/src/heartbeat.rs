@@ -75,6 +75,13 @@ async fn next_exec(rx: &mut Option<tokio::sync::mpsc::Receiver<u32>>) -> Option<
         None => std::future::pending().await,
     }
 }
+async fn next_request(rx: &mut Option<tokio::sync::mpsc::Receiver<common::messages::TimeRequest>>) -> Option<common::messages::TimeRequest> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Entries per `app_usage_sync` message (a long offline period can pile up days).
 const APP_SYNC_CHUNK: usize = 500;
 
@@ -243,6 +250,7 @@ impl HeartbeatLoop {
         let mut app_ticks: u64 = 0;
         // a managed child started a program: one quick pass shortly after
         let mut exec_rx = if self.app_tracker.is_some() { crate::exec_watch::start() } else { None };
+        let mut request_rx = self.status_handle.as_ref().and_then(|h| h.take_requests());
         if let Some(rx) = self.app_notice_rx.take() {
             tokio::spawn(app_notices(rx));
         }
@@ -331,6 +339,15 @@ impl HeartbeatLoop {
                     }
                 }
 
+                request = next_request(&mut request_rx) => match request {
+                    Some(request) => {
+                        if let Err(e) = ws_client::send(&self.outbound_tx, common::messages::MSG_TIME_REQUEST, &request).await {
+                            tracing::warn!("Sending the request for more time failed: {e}");
+                        }
+                    }
+                    None => request_rx = None,
+                },
+
                 _ = app_scan_ticker.tick(), if self.app_tracker.is_some() => {
                     self.track_app_usage(&session_states).await;
                     app_ticks += 1;
@@ -366,6 +383,7 @@ impl HeartbeatLoop {
                         counting: uid_is_counting(session_states, uid) && !locked.contains(&uid),
                         groups: db.get_cached_app_groups(uid, &today).unwrap_or_default(),
                         approval: db.get_cached_app_approval(uid).unwrap_or_default(),
+                        pass: db.pass_remaining(uid, &today).unwrap_or(0) > 0,
                     })
                 })
                 .collect()
@@ -393,7 +411,8 @@ impl HeartbeatLoop {
         self.tracked_uids = users.iter().map(|u| u.uid).collect();
         let Some(tracker) = self.app_tracker.as_mut() else { return };
         // ~2-6 ms of /proc reads (Phase 0, step 0.6): fine inline every 5 s.
-        let result = tracker.tick(Instant::now(), &users);
+        let mut result = tracker.tick(Instant::now(), &users);
+        result.add_groups.retain(|(uid, _, _)| !users.iter().any(|u| u.uid == *uid && u.pass));
         let today = Local::now().date_naive().to_string();
         self.store_app_usage(&result, &today).await;
         let in_use: HashMap<u32, HashSet<String>> = result.add_groups.iter().fold(HashMap::new(), |mut m, (uid, g, _)| {
@@ -414,9 +433,16 @@ impl HeartbeatLoop {
     async fn close_apps_over_limit(&mut self, users: &[TrackedUser], result: &crate::app_usage::TickResult) -> usize {
         use crate::app_enforce::Reason;
         let managed: HashSet<u32> = users.iter().map(|u| u.uid).collect();
-        let groups: HashMap<u32, Vec<common::models::AppGroupConfig>> = users.iter().map(|u| (u.uid, u.groups.clone())).collect();
+        // during a parent pass only the apps the parents blocked stay closed
+        let groups: HashMap<u32, Vec<common::models::AppGroupConfig>> = users
+            .iter()
+            .map(|u| {
+                let groups = if u.pass { crate::app_enforce::blocked_during_pass(&u.groups, u.approval.as_ref()) } else { u.groups.clone() };
+                (u.uid, groups)
+            })
+            .collect();
         let approval: HashMap<u32, common::models::AppApprovalConfig> =
-            users.iter().filter_map(|u| Some((u.uid, u.approval.clone()?))).collect();
+            users.iter().filter(|u| !u.pass).filter_map(|u| Some((u.uid, u.approval.clone()?))).collect();
         // a window counts once it has been there a moment: GNOME has it on
         // screen by then (closed earlier, GNOME keeps waiting for it)
         let now = Instant::now();
@@ -839,7 +865,7 @@ impl HeartbeatLoop {
                             .unwrap_or(1440);
                         let used_min = {
                             let db = self.db.lock().await;
-                            (db.get_usage_seconds(uid, &today).unwrap_or(0) / 60) as i32
+                            (db.counted_usage_seconds(uid, &today).unwrap_or(0) / 60) as i32
                         };
                         let remaining = (limit + new_adj - used_min).max(0);
                         let reason = u.adjustment_message.clone();
@@ -875,6 +901,8 @@ impl HeartbeatLoop {
                             entry.remaining_minutes,
                             enforce_str(entry.enforce.clone()),
                         )?;
+                        db.set_pass(entry.local_uid, &today, entry.pass_remaining_seconds)?;
+                        db.set_time_request(entry.local_uid, &today, entry.time_request.as_ref())?;
                         // group time on the child's other computers (app limits)
                         if let Err(e) = db.save_group_elsewhere(entry.local_uid, &today, &entry.group_usage_elsewhere) {
                             tracing::warn!("Caching group usage failed: {e}");
@@ -1163,6 +1191,7 @@ impl HeartbeatLoop {
             if active_secs > 0 {
                 let db = self.db.lock().await;
                 db.add_usage_seconds(uid, today, active_secs as u64)?;
+                db.use_pass(uid, today, active_secs as u64)?;
             }
 
             if let Some(Some(since)) = active_since.get_mut(&uid) {
@@ -1286,6 +1315,8 @@ impl HeartbeatLoop {
                     if self.app_tracker.is_some() {
                         caps.push("app_usage".to_string());
                     }
+                    caps.push("pass".to_string());
+                    caps.push("time_request".to_string());
                     caps
                 },
                 cloud_account: self.cloud_account.clone(),
@@ -1361,16 +1392,20 @@ impl HeartbeatLoop {
             return Ok(());
         }
 
-        let usage: Vec<UsageEntry> = unsynced
-            .iter()
-            .filter_map(|(uid, date, secs)| {
-                date.parse::<NaiveDate>().ok().map(|d| UsageEntry {
-                    local_uid: *uid,
-                    date: d,
-                    used_seconds: *secs,
+        let usage: Vec<UsageEntry> = {
+            let db = self.db.lock().await;
+            unsynced
+                .iter()
+                .filter_map(|(uid, date, secs)| {
+                    date.parse::<NaiveDate>().ok().map(|d| UsageEntry {
+                        local_uid: *uid,
+                        date: d,
+                        used_seconds: *secs,
+                        pass_seconds: db.pass_used(*uid, date).unwrap_or(0),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
 
         ws_client::send(&self.outbound_tx, MSG_USAGE_SYNC, &UsageSync { usage }).await?;
 
@@ -1529,6 +1564,7 @@ mod tests {
             app_groups: Vec::new(),
             app_approval: None,
             parent_lock: None,
+            extra_windows: Vec::new(),
         }
     }
 
@@ -1717,6 +1753,8 @@ mod tests {
                 next_window_starts_at: None,
                 enforce,
                 group_usage_elsewhere: Vec::new(),
+                pass_remaining_seconds: None,
+                time_request: None,
             }],
         })
     }

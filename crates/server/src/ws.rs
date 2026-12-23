@@ -1,10 +1,10 @@
 use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket};
 use common::messages::{
-    AgentHello, AppRequest, AppUsageSync, Heartbeat, LogResponse, PairingAccepted, PairingRequest,
+    AgentHello, AppRequest, AppUsageSync, Heartbeat, LogResponse, TimeRequest, PairingAccepted, PairingRequest,
     RemainingUpdate, Unpair, UsageSync, UserListUpdate, MSG_AGENT_HELLO, MSG_APP_REQUEST, MSG_APP_USAGE_SYNC,
     MSG_CONFIG_PUSH, MSG_HEARTBEAT,
-    MSG_LOG_RESPONSE, MSG_PAIRING_ACCEPTED, MSG_PAIRING_REQUEST, MSG_REMAINING_UPDATE, MSG_UNPAIR,
+    MSG_LOG_RESPONSE, MSG_TIME_REQUEST, MSG_PAIRING_ACCEPTED, MSG_PAIRING_REQUEST, MSG_REMAINING_UPDATE, MSG_UNPAIR,
     MSG_USAGE_SYNC, MSG_USER_LIST_UPDATE,
 };
 use common::protocol::WssMessage;
@@ -217,6 +217,8 @@ async fn handle_agent_hello(
     db::update_agent_web_filter(&state.db, agent.id, web_filter_available).await?;
     let app_usage_available = hello.capabilities.iter().any(|c| c == "app_usage");
     db::update_agent_app_usage(&state.db, agent.id, app_usage_available).await?;
+    // the UI asks by feature, never by version number
+    db::update_agent_capabilities(&state.db, agent.id, &hello.capabilities).await?;
     tracing::info!("Agent '{}' connected (v{}, config_v{}, capabilities={:?})", hello.hostname, hello.agent_version, hello.last_config_version, hello.capabilities);
 
     let agent_users = db::list_agent_users(&state.db, agent.id).await?;
@@ -294,6 +296,7 @@ async fn handle_agent_message(
         MSG_AGENT_HELLO => {
             let hello: AgentHello = envelope.parse_payload()?;
             db::update_agent_hello(&state.db, agent_id, &hello.hostname, &hello.timezone, &hello.agent_version).await?;
+            db::update_agent_capabilities(&state.db, agent_id, &hello.capabilities).await?;
         }
 
         MSG_USER_LIST_UPDATE => {
@@ -336,6 +339,9 @@ async fn handle_agent_message(
                     // entry.used_seconds is the agent's whole cumulative total for the
                     // day (a snapshot), not a delta — reconcile, don't add (#13).
                     db::reconcile_usage_seconds(&state.db, au.id, &date_str, entry.used_seconds as i64).await?;
+                    if let (Some(profile_id), true) = (au.profile_id, entry.pass_seconds > 0) {
+                        crate::extra::reconcile_pass(&state.db, profile_id, au.id, &date_str, entry.pass_seconds as i64).await?;
+                    }
                 }
             }
         }
@@ -352,6 +358,16 @@ async fn handle_agent_message(
             }
         }
 
+        MSG_TIME_REQUEST => {
+            let req: TimeRequest = envelope.parse_payload()?;
+            let profile = db::get_agent_user(&state.db, agent_id, req.local_uid).await?.and_then(|au| au.profile_id);
+            if let Some(profile) = profile {
+                let stored = crate::extra::create_request(&state.db, profile, req.minutes, req.group_id.as_deref(), chrono::Utc::now()).await?;
+                tracing::info!("Agent {agent_id}: request for {} more minutes ({})", req.minutes, if stored { "waiting" } else { "ignored" });
+                // so the child sees it is waiting
+                crate::api::extra::push_remaining(state, profile).await?;
+            }
+        }
         MSG_APP_REQUEST => {
             let req: AppRequest = envelope.parse_payload()?;
             // a new app: into the child's Blocked group, with a notice on the dashboard

@@ -109,6 +109,18 @@ pub struct Selection {
 /// in a group that is exhausted or blocked today. An app counts once one of its
 /// processes shows a window (`shows_window`), or after `NO_WINDOW_AFTER` without
 /// one — except a background D-Bus service, which waits for its window.
+/// What still applies to a child's apps during a parent pass: the apps the
+/// parents blocked. Group limits and the approval of new apps are lifted, also
+/// for apps still waiting for an answer.
+pub fn blocked_during_pass(groups: &[AppGroupConfig], approval: Option<&AppApprovalConfig>) -> Vec<AppGroupConfig> {
+    let pending = approval.and_then(|a| a.pending.as_deref()).unwrap_or_default();
+    let mut blocked: Vec<AppGroupConfig> = groups.iter().filter(|g| g.builtin.as_deref() == Some("blocked")).cloned().collect();
+    for g in &mut blocked {
+        g.rules.retain(|r| !pending.contains(&r.value));
+    }
+    blocked
+}
+
 pub fn select(
     procs: &[RunningProc],
     status: &HashMap<u32, Vec<GroupStatus>>,
@@ -813,5 +825,25 @@ mod tests {
         assert!(bystander.try_wait().unwrap().is_none(), "untargeted process must survive");
         bystander.kill().unwrap();
         let _ = bystander.wait();
+    }
+
+    #[test]
+    fn a_pass_keeps_only_what_the_parents_blocked() {
+        let rule = |v: &str| GroupRule { kind: common::apps::RuleKind::AppId, value: v.into(), exclude: false };
+        let group = |id: &str, builtin: Option<&str>, apps: &[&str]| AppGroupConfig {
+            id: id.into(),
+            name: id.into(),
+            builtin: builtin.map(Into::into),
+            rules: apps.iter().map(|a| rule(a)).collect(),
+            daily_limits: vec![],
+            adjustment_today: 0,
+            no_approval: false,
+        };
+        let groups = [group("games", Some("games"), &["desktop:game"]), group("blocked", Some("blocked"), &["desktop:bad", "desktop:new"])];
+        let approval = AppApprovalConfig { approved: vec![], denied: vec![], pending: Some(vec!["desktop:new".into()]) };
+        let left = blocked_during_pass(&groups, Some(&approval));
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].rules.iter().map(|r| r.value.as_str()).collect::<Vec<_>>(), ["desktop:bad"]);
+        assert_eq!(blocked_during_pass(&groups, None)[0].rules.len(), 2);
     }
 }

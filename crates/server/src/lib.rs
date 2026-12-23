@@ -5,6 +5,8 @@ pub mod app_usage;
 pub mod auto_update;
 pub mod config;
 pub mod db;
+pub mod extra;
+pub mod notices;
 pub mod release_check;
 pub mod remaining;
 pub mod state;

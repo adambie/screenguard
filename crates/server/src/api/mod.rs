@@ -14,6 +14,7 @@ use crate::state::AppState;
 pub mod auth;
 pub mod agents;
 pub mod apps;
+pub mod extra;
 pub mod profiles;
 pub mod settings;
 pub mod usage;
@@ -60,6 +61,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/profiles/{id}/lock", post(profiles::lock_profile))
         .route("/profiles/{id}/unlock", post(profiles::unlock_profile))
         .route("/profiles/{id}/notify", post(profiles::notify_profile))
+        // Parent pass, preview of extra time, requests from children (#23, #43)
+        .route("/profiles/{id}/pass", post(extra::give_pass).delete(extra::end_pass))
+        .route("/profiles/{id}/extra-preview", get(extra::preview))
+        .route("/time-requests", get(extra::list_requests))
+        .route("/time-requests/{id}/decide", post(extra::decide))
         // Blocked domains
         .route("/profiles/{id}/blocked-domains", get(profiles::get_blocked_domains).put(profiles::set_blocked_domains).post(profiles::add_blocked_domain))
         .route("/profiles/{id}/blocked-domains/{domain_id}", patch(profiles::patch_blocked_domain).delete(profiles::delete_blocked_domain))

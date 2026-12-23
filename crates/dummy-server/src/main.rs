@@ -256,6 +256,8 @@ async fn handle_agent_message(
                     next_window_starts_at: None,
                     enforce: EnforceAction::Allow,
                     group_usage_elsewhere: Vec::new(),
+                    pass_remaining_seconds: None,
+                    time_request: None,
                 })
                 .collect();
 
@@ -320,6 +322,7 @@ async fn send_config_push(
             app_groups: Vec::new(),
             app_approval: None,
             parent_lock: None,
+            extra_windows: Vec::new(),
         })
         .collect();
 
