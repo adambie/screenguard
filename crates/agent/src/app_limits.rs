@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use common::child_usage::{AppUsageView, GroupUsageView};
 use common::models::AppGroupConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +55,52 @@ pub fn group_status(
             })
         })
         .collect()
+}
+
+/// Every group of the profile for the child's dashboard (#48): today's limit
+/// (with extra time) when it has one, and time on all the child's computers.
+pub fn group_views(
+    groups: &[AppGroupConfig],
+    weekday: u8,
+    local_used: &HashMap<String, u64>,
+    elsewhere: &HashMap<String, u64>,
+    lang: &str,
+) -> Vec<GroupUsageView> {
+    groups
+        .iter()
+        .map(|g| {
+            let limit = g.daily_limits.iter().find(|l| l.day_of_week == weekday).map(|l| l.allowed_minutes);
+            let allowed = limit.map(|l| if l == 0 { 0 } else { (l as i64 + g.adjustment_today as i64).max(0) as u64 * 60 });
+            GroupUsageView {
+                id: g.id.clone(),
+                name: crate::i18n::group_name(g.builtin.as_deref(), &g.name, lang),
+                builtin: g.builtin.clone(),
+                limit_seconds: allowed,
+                used_seconds: local_used.get(&g.id).copied().unwrap_or(0) + elsewhere.get(&g.id).copied().unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+/// Today's apps on this computer, most used first, each with the group it counts towards.
+/// `rows` are (app id, display name, `;`-separated categories, seconds).
+pub fn app_views(groups: &[AppGroupConfig], rows: &[(String, String, String, u64)]) -> Vec<AppUsageView> {
+    let order: Vec<(&str, &[common::apps::GroupRule])> = groups.iter().map(|g| (g.id.as_str(), g.rules.as_slice())).collect();
+    let mut apps: Vec<AppUsageView> = rows
+        .iter()
+        .filter(|(_, _, _, secs)| *secs > 0)
+        .map(|(id, name, cats, secs)| {
+            let cats: Vec<String> = cats.split(';').filter(|c| !c.is_empty()).map(str::to_string).collect();
+            AppUsageView {
+                id: id.clone(),
+                name: name.clone(),
+                used_seconds: *secs,
+                group_id: common::apps::assign_group(&order, id, &cats).map(str::to_string),
+            }
+        })
+        .collect();
+    apps.sort_by(|a, b| b.used_seconds.cmp(&a.used_seconds).then_with(|| a.name.cmp(&b.name)));
+    apps
 }
 
 /// Warning thresholds to fire now, as (group id, minutes left). Only for groups
@@ -154,5 +201,34 @@ mod tests {
         assert_eq!(due_warnings(&st(5 * 60), &in_use, &th, &mut n), vec![("games".to_string(), 5)]);
         // exhausted: no warning
         assert!(due_warnings(&st(0), &in_use, &th, &mut HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn group_views_list_every_group_with_extra_time_and_blocked_days() {
+        let mut games = group("games", Some("games"), &[(0, 60), (1, 0)]);
+        games.adjustment_today = 15;
+        let school = group("school", None, &[]);
+        let groups = vec![games, school];
+        let v = group_views(&groups, 0, &map(&[("games", 600)]), &map(&[("games", 300), ("school", 60)]), "en");
+        assert_eq!(v.len(), 2);
+        assert_eq!((v[0].limit_seconds, v[0].used_seconds), (Some(75 * 60), 900));
+        assert_eq!((v[1].limit_seconds, v[1].used_seconds), (None, 60));
+        // a blocked day stays blocked whatever extra time was given
+        let v = group_views(&groups, 1, &HashMap::new(), &HashMap::new(), "en");
+        assert_eq!(v[0].limit_seconds, Some(0));
+    }
+
+    #[test]
+    fn app_views_sort_by_time_and_assign_groups() {
+        let groups = vec![group("games", Some("games"), &[(0, 60)])];
+        let rows = vec![
+            ("desktop:firefox".to_string(), "Firefox".to_string(), "Network;WebBrowser".to_string(), 120),
+            ("desktop:tux".to_string(), "Tux Racer".to_string(), "Game;".to_string(), 600),
+            ("desktop:idle".to_string(), "Idle".to_string(), String::new(), 0),
+        ];
+        let v = app_views(&groups, &rows);
+        assert_eq!(v.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Tux Racer", "Firefox"]);
+        assert_eq!(v[0].group_id.as_deref(), Some("games"));
+        assert_eq!(v[1].group_id, None);
     }
 }

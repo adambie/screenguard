@@ -1,0 +1,629 @@
+// The child's dashboard (#48). Colours, radii and type follow the web UI
+// (webui/templates/base.html): light and dark palettes, 8px cards.
+
+import { ScrollView } from "std-widgets.slint";
+
+export global Theme {
+    in-out property <bool> dark: false;
+    out property <color> page: dark ? #0e1117 : #f7f7f8;
+    out property <color> card: dark ? #181c2a : #ffffff;
+    out property <color> inset: dark ? #21263a : #f4f4f5;
+    out property <color> border: dark ? #2c3150 : #e4e4e7;
+    out property <color> text: dark ? #dde1f0 : #18181b;
+    out property <color> muted: dark ? #8490ac : #71717a;
+    out property <color> soft: dark ? #b4bcd4 : #52525b;
+    out property <color> accent: #2563eb;
+    out property <color> ok: dark ? #22c55e : #16a34a;
+    out property <color> warn: dark ? #f59e0b : #d97706;
+    out property <color> danger: dark ? #ef4444 : #dc2626;
+    // text-safe variants of the tones (4.5:1 on the card)
+    out property <color> ok-text: dark ? #4ade80 : #15803d;
+    out property <color> warn-text: dark ? #fbbf24 : #b45309;
+    out property <color> danger-text: dark ? #f87171 : #b91c1c;
+    out property <color> accent-text: dark ? #60a5fa : #1d4ed8;
+    out property <length> radius: 8px;
+
+    public pure function tone-color(t: int) -> color {
+        if t == 0 { return accent; }
+        if t == 1 { return ok; }
+        if t == 2 { return warn; }
+        if t == 3 { return danger; }
+        return muted;
+    }
+    public pure function tone-text(t: int) -> color {
+        if t == 0 { return accent-text; }
+        if t == 1 { return ok-text; }
+        if t == 2 { return warn-text; }
+        if t == 3 { return danger-text; }
+        return soft;
+    }
+}
+
+export struct HeroData {
+    visible: bool,
+    ring-path: string,
+    ring-text: string,
+    ring-sub: string,
+    headline: string,
+    used: string,
+    window: string,
+    tone: int,
+}
+
+export struct RowData {
+    glyph: int,
+    title: string,
+    value: string,
+    tone: int,
+    has-progress: bool,
+    progress: float,
+    detail: string,
+}
+
+export struct ChoiceData {
+    key: string,
+    label: string,
+    detail: string,
+    checked: bool,
+}
+
+component Glyph inherits Rectangle {
+    in property <int> kind;
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    background: kind == 0 ? (Theme.dark ? #3b2a12 : #fef3c7) : kind == 1 ? (Theme.dark ? #172554 : #dbeafe) : Theme.inset;
+    property <color> ink: kind == 0 ? Theme.warn-text : kind == 1 ? Theme.accent-text : Theme.soft;
+    Path {
+        width: 18px;
+        height: 18px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: ink;
+        stroke-width: 2px;
+        fill: transparent;
+        commands: kind == 0 ? "M6 7h12a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4v-3a4 4 0 0 1 4-4zM7 11v3M5.5 12.5h3M16 11.5h.01M18 13.5h.01"
+            : kind == 1 ? "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"
+            : kind == 2 ? "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"
+            : "M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5l8-4.5M12 12v9";
+    }
+}
+
+component Card inherits Rectangle {
+    background: Theme.card;
+    border-color: Theme.border;
+    border-width: 1px;
+    border-radius: Theme.radius;
+}
+
+component Caption inherits Text {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    color: Theme.muted;
+}
+
+component IconButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    callback clicked;
+    width: 44px;
+    height: 44px;
+    border-radius: Theme.radius;
+    background: ta.has-hover ? Theme.inset : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { clicked(); }
+    forward-focus: fs;
+    fs := FocusScope {
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" { clicked(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        border-radius: Theme.radius;
+        border-width: fs.has-focus ? 2px : 0px;
+        border-color: Theme.accent;
+    }
+    Path {
+        width: 20px;
+        height: 20px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: Theme.soft;
+        stroke-width: 2px;
+        fill: transparent;
+        commands: icon;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A tick box or radio with its label; the whole row is the target (44px).
+component Option inherits Rectangle {
+    in property <string> text;
+    in property <string> detail;
+    in property <bool> checked;
+    in property <bool> radio: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    min-height: 44px;
+    opacity: enabled ? 1 : 0.5;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { toggled(radio ? true : !checked); } }
+    forward-focus: fs;
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" { toggled(radio ? true : !checked); return accept; }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { toggled(radio ? true : !checked); }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: stretch;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: radio ? 9px : 4px;
+                border-width: checked ? 0px : 1.5px;
+                border-color: fs.has-focus ? Theme.accent : Theme.muted;
+                background: checked ? Theme.accent : Theme.card;
+                drop-shadow-blur: fs.has-focus ? 4px : 0px;
+                drop-shadow-color: Theme.accent;
+                if checked && radio: Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: white;
+                }
+                if checked && !radio: Path {
+                    x: 2px;
+                    y: 2px;
+                    width: 14px;
+                    height: 14px;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 14;
+                    viewbox-height: 14;
+                    stroke: white;
+                    stroke-width: 2px;
+                    fill: transparent;
+                    commands: "M3 7.5L5.8 10.2L11 4.2";
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.text;
+                color: Theme.text;
+                font-size: 14px;
+                wrap: word-wrap;
+            }
+            if detail != "": Text {
+                text: root.detail;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+component CheckOption inherits Option {
+    accessible-role: checkbox;
+}
+
+component RadioOption inherits Option {
+    radio: true;
+    accessible-role: radio-button;
+}
+
+component Segmented inherits Rectangle {
+    in property <[string]> items;
+    in-out property <int> selected;
+    callback picked(int);
+    height: 36px;
+    border-radius: Theme.radius;
+    background: Theme.inset;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for item[i] in items: Rectangle {
+            border-radius: 6px;
+            background: i == selected ? Theme.card : transparent;
+            drop-shadow-blur: i == selected ? 2px : 0px;
+            drop-shadow-color: #0000001a;
+            accessible-role: radio-button;
+            accessible-checkable: true;
+            accessible-checked: i == selected;
+            accessible-label: item;
+            accessible-action-default => { picked(i); }
+            Text {
+                text: item;
+                font-size: 13px;
+                font-weight: i == selected ? 600 : 400;
+                color: i == selected ? Theme.text : Theme.soft;
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => { picked(i); }
+            }
+        }
+    }
+}
+
+component CounterCard inherits Card {
+    in property <RowData> item;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 10px;
+            Glyph { kind: item.glyph; }
+            Text {
+                text: item.title;
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Text {
+                text: item.value;
+                font-size: 14px;
+                font-weight: 600;
+                color: Theme.tone-text(item.tone);
+                vertical-alignment: center;
+            }
+        }
+        if item.has-progress: Rectangle {
+            height: 8px;
+            border-radius: 4px;
+            background: Theme.inset;
+            accessible-role: progress-indicator;
+            accessible-value: round(item.progress * 100) + "%";
+            Rectangle {
+                x: 0;
+                width: parent.width * item.progress;
+                border-radius: 4px;
+                background: Theme.tone-color(item.tone);
+            }
+        }
+        if item.detail != "": Text {
+            text: item.detail;
+            font-size: 12px;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component HeroCard inherits Card {
+    in property <HeroData> hero;
+    in property <string> caption;
+    HorizontalLayout {
+        padding: 20px;
+        spacing: 20px;
+        Rectangle {
+            width: 124px;
+            height: 124px;
+            accessible-role: progress-indicator;
+            accessible-label: hero.headline;
+            Path {
+                width: 124px;
+                height: 124px;
+                viewbox-width: 124;
+                viewbox-height: 124;
+                stroke: Theme.inset;
+                stroke-width: 12px;
+                fill: transparent;
+                commands: "M62 8a54 54 0 1 1 0 108a54 54 0 1 1 0-108";
+            }
+            if hero.ring-path != "": Path {
+                width: 124px;
+                height: 124px;
+                viewbox-width: 124;
+                viewbox-height: 124;
+                stroke: Theme.tone-color(hero.tone);
+                stroke-width: 12px;
+                stroke-line-cap: round;
+                fill: transparent;
+                commands: hero.ring-path;
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: hero.ring-text;
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: hero.ring-sub;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            spacing: 6px;
+            Caption { text: caption; wrap: word-wrap; }
+            Text {
+                text: hero.headline;
+                font-size: 20px;
+                font-weight: 700;
+                color: hero.tone == 3 ? Theme.danger-text : Theme.text;
+                wrap: word-wrap;
+            }
+            Text { text: hero.used; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
+            if hero.window != "": Text { text: hero.window; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
+        }
+    }
+}
+
+export component DashboardWindow inherits Window {
+    title: "ScreenGuard";
+    icon: @image-url("icon.png");
+    preferred-width: 420px;
+    min-width: 360px;
+    preferred-height: 680px;
+    min-height: 420px;
+    background: Theme.page;
+    default-font-size: 14px;
+
+    // strings
+    in property <string> greeting;
+    in property <string> date-line;
+    in property <string> version;
+    in property <string> s-screen-time;
+    in property <string> s-settings;
+    in property <string> s-back;
+    in property <string> s-offline;
+    in property <string> s-offline-hint;
+    in property <string> s-nothing;
+    in property <string> s-counters;
+    in property <string> s-automatic;
+    in property <string> s-automatic-hint;
+    in property <string> s-choose;
+    in property <string> s-groups;
+    in property <string> s-apps;
+    in property <string> s-no-apps;
+    in property <string> s-tray;
+    in property <string> s-show-label;
+    in property <string> s-open-at-login;
+    in property <string> s-theme;
+    in property <[string]> s-themes;
+
+    // main view
+    in property <bool> offline;
+    in property <bool> nothing-chosen;
+    in property <HeroData> hero;
+    in property <[RowData]> rows;
+    in property <string> updated;
+
+    // settings
+    in-out property <bool> show-settings: false;
+    in property <bool> chosen-mode;
+    in property <ChoiceData> total-choice;
+    in property <[ChoiceData]> group-choices;
+    in property <[ChoiceData]> app-choices;
+    in property <bool> show-label;
+    in property <bool> open-at-login;
+    in property <int> theme-index;
+
+    callback set-chosen-mode(bool);
+    callback toggle-choice(string, bool);
+    callback set-show-label(bool);
+    callback set-open-at-login(bool);
+    callback set-theme(int);
+
+    VerticalLayout {
+        // header
+        Rectangle {
+            background: Theme.card;
+            HorizontalLayout {
+                padding-left: show-settings ? 8px : 20px;
+                padding-right: 8px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 12px;
+                if show-settings: IconButton {
+                    label: s-back;
+                    icon: "M15 18l-6-6l6-6";
+                    clicked => { show-settings = false; }
+                }
+                if !show-settings: VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: @image-url("icon.png");
+                        width: 32px;
+                        height: 32px;
+                        accessible-role: none;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: show-settings ? s-settings : greeting;
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        overflow: elide;
+                    }
+                    if !show-settings: Text { text: date-line; font-size: 12px; color: Theme.muted; }
+                }
+                if !show-settings: IconButton {
+                    label: s-settings;
+                    icon: "M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3a1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5a1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8a1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1a1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5a1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z";
+                    clicked => { show-settings = true; }
+                }
+            }
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Theme.border;
+            }
+        }
+
+        // main view
+        if !show-settings: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                alignment: start;
+                if offline: Card {
+                    VerticalLayout {
+                        padding: 20px;
+                        spacing: 8px;
+                        Text { text: s-offline; font-size: 16px; font-weight: 600; color: Theme.text; wrap: word-wrap; }
+                        Text { text: s-offline-hint; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
+                    }
+                }
+                if !offline && hero.visible: HeroCard {
+                    hero: root.hero;
+                    caption: s-screen-time;
+                }
+                if !offline: VerticalLayout {
+                    spacing: 12px;
+                    for r in rows: CounterCard { item: r; }
+                }
+                if !offline && nothing-chosen: Text {
+                    text: s-nothing;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        // settings view
+        if show-settings: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                alignment: start;
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        padding-top: 14px;
+                        padding-bottom: 8px;
+                        spacing: 2px;
+                        Caption { text: s-counters; }
+                        RadioOption {
+                            text: s-automatic;
+                            detail: s-automatic-hint;
+                            checked: !chosen-mode;
+                            toggled => { set-chosen-mode(false); }
+                        }
+                        RadioOption {
+                            text: s-choose;
+                            checked: chosen-mode;
+                            toggled => { set-chosen-mode(true); }
+                        }
+                        VerticalLayout {
+                            padding-left: 28px;
+                            spacing: 0px;
+                            CheckOption {
+                                text: total-choice.label;
+                                checked: total-choice.checked;
+                                enabled: chosen-mode;
+                                toggled(on) => { toggle-choice(total-choice.key, on); }
+                            }
+                            if group-choices.length > 0: Text { text: s-groups; font-size: 12px; color: Theme.muted; }
+                            for c in group-choices: CheckOption {
+                                text: c.label;
+                                detail: c.detail;
+                                checked: c.checked;
+                                enabled: chosen-mode;
+                                toggled(on) => { toggle-choice(c.key, on); }
+                            }
+                            Rectangle { height: 6px; }
+                            Text { text: s-apps; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
+                            if app-choices.length == 0: Text {
+                                text: s-no-apps;
+                                font-size: 13px;
+                                color: Theme.soft;
+                                height: 36px;
+                                vertical-alignment: center;
+                            }
+                            for c in app-choices: CheckOption {
+                                text: c.label;
+                                detail: c.detail;
+                                checked: c.checked;
+                                enabled: chosen-mode;
+                                toggled(on) => { toggle-choice(c.key, on); }
+                            }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        padding-top: 14px;
+                        padding-bottom: 8px;
+                        spacing: 2px;
+                        Caption { text: s-tray; }
+                        CheckOption {
+                            text: s-show-label;
+                            checked: show-label;
+                            toggled(on) => { set-show-label(on); }
+                        }
+                        CheckOption {
+                            text: s-open-at-login;
+                            checked: open-at-login;
+                            toggled(on) => { set-open-at-login(on); }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Caption { text: s-theme; }
+                        Segmented {
+                            items: s-themes;
+                            selected: theme-index;
+                            picked(i) => { set-theme(i); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // footer
+        Rectangle {
+            background: Theme.card;
+            height: 40px;
+            Rectangle { y: 0; height: 1px; background: Theme.border; }
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                Text { text: updated; font-size: 12px; color: Theme.muted; vertical-alignment: center; horizontal-stretch: 1; }
+                Text { text: version; font-size: 12px; color: Theme.muted; vertical-alignment: center; }
+            }
+        }
+    }
+}

@@ -57,3 +57,40 @@ pub fn tooltip_unavailable(lang: &str) -> &'static str {
         _    => "Status unavailable",
     }
 }
+
+/// One app group's time in the tooltip (#48), e.g. "Games: 15m left".
+pub fn group_left(lang: &str, time: &str) -> String {
+    match lang {
+        "pl" => format!("zostało {time}"),
+        "hu" => format!("még {time}"),
+        "de" => format!("noch {time}"),
+        "es" => format!("quedan {time}"),
+        "fr" => format!("encore {time}"),
+        "pt" => format!("restam {time}"),
+        _    => format!("{time} left"),
+    }
+}
+
+pub fn group_none_left(lang: &str) -> &'static str {
+    match lang {
+        "pl" => "brak czasu",
+        "hu" => "elfogyott az idő",
+        "de" => "keine Zeit mehr",
+        "es" => "sin tiempo",
+        "fr" => "plus de temps",
+        "pt" => "sem tempo",
+        _    => "no time left",
+    }
+}
+
+pub fn menu_open_dashboard(lang: &str) -> &'static str {
+    match lang {
+        "pl" => "Pokaż mój czas",
+        "hu" => "Időm megtekintése",
+        "de" => "Meine Zeit anzeigen",
+        "es" => "Ver mi tiempo",
+        "fr" => "Voir mon temps",
+        "pt" => "Ver o meu tempo",
+        _    => "Show my time",
+    }
+}
