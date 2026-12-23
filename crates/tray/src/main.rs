@@ -149,7 +149,7 @@ impl TrayState {
             "lock" => Self {
                 status: "NeedsAttention".into(),
                 icon_name: "system-lock-screen".into(),
-                title: "Locked".into(),
+                title: i18n::label_locked(lang).into(),
                 tooltip: i18n::tooltip_locked(lang).into(),
                 icon: IconKind::Locked,
                 label: String::new(),
@@ -170,7 +170,7 @@ impl TrayState {
                     None => effective > 23 * 3600,
                 };
                 let (title, tooltip) = if unlimited {
-                    ("Unlimited".into(), i18n::tooltip_unlimited(lang).into())
+                    (i18n::label_unlimited(lang).into(), i18n::tooltip_unlimited(lang).into())
                 } else {
                     let t = fmt_remaining(effective);
                     let tip = i18n::tooltip_remaining(lang, &t);
@@ -198,7 +198,7 @@ impl TrayState {
 /// that one is shown as "<1m".
 fn fmt_remaining(secs: i64) -> String {
     if secs <= 0 {
-        return "Time's up!".to_string();
+        return "0m".to_string();
     }
     if secs <= 60 {
         return "<1m".to_string();
@@ -743,5 +743,13 @@ mod tests {
         assert_eq!(TrayState::from_status(&st, &TraySettings::default()).label, "30m");
         let off = TraySettings { show_label: false, ..Default::default() };
         assert_eq!(TrayState::from_status(&st, &off).label, "");
+    }
+
+    #[test]
+    fn labels_are_translated() {
+        let pl = |r, e| TrayState::from_values(r, e, NOW, "pl", Some(r < 86_000), NOW).title;
+        assert_eq!(pl(0, "lock"), "Zablokowane");
+        assert_eq!(pl(86_400, "allow"), "Bez limitu");
+        assert_eq!(fmt_remaining(0), "0m");
     }
 }
