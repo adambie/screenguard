@@ -34,7 +34,7 @@ pub fn read(db: &Db, uid: u32, today: NaiveDate, now: &ChildUsage) -> UsageHisto
         })
         .collect();
     let limits = db.get_cached_daily_limits(uid).unwrap_or_default();
-    let groups = db.get_cached_app_groups(uid).unwrap_or_default();
+    let groups = db.get_cached_app_groups(uid, &today.to_string()).unwrap_or_default();
     let elsewhere: u64 = db.get_group_elsewhere(uid, &today.to_string()).unwrap_or_default().values().sum();
     build(&days, &limits, &groups, now, elsewhere)
 }
