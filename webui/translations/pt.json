@@ -412,7 +412,7 @@
   "pass.hint": "Sem limites, a partir de agora. Só conta enquanto o computador é usado.",
   "pass.active": "Sem limites: faltam {time}",
   "pass.end": "Terminar o passe",
-  "pass.needs_update": "É preciso atualizar {computers}. Aí um passe desbloqueia e retira o limite de ecrã, mas os limites de aplicações mantêm-se.",
+  "pass.needs_update": "É preciso atualizar {computers}. Aí um passe desbloqueia e retira o limite de ecrã, mas os limites de aplicações e a aprovação de novas aplicações mantêm-se.",
   "extra.preview_move": "Permitido hoje até {from} → {to}",
   "extra.preview_now": "O horário permitido de hoje já acabou: o computador abre agora, até às {to}.",
   "extra.move_hours": "Mover o horário permitido",

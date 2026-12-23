@@ -412,7 +412,7 @@
   "pass.hint": "Ab jetzt ohne Limits. Läuft nur, während der Computer benutzt wird.",
   "pass.active": "Ohne Limits: noch {time}",
   "pass.end": "Freigabe beenden",
-  "pass.needs_update": "Update nötig auf {computers}. Dort entsperrt eine Freigabe und hebt die Bildschirmzeit auf, App-Limits bleiben aber.",
+  "pass.needs_update": "Update nötig auf {computers}. Dort entsperrt eine Freigabe und hebt die Bildschirmzeit auf, App-Limits und die Freigabe neuer Apps bleiben aber.",
   "extra.preview_move": "Heute erlaubt bis {from} → {to}",
   "extra.preview_now": "Die erlaubten Zeiten für heute sind vorbei: Der Computer öffnet jetzt, bis {to}.",
   "extra.move_hours": "Erlaubte Zeiten verschieben",
