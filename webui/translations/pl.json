@@ -412,7 +412,7 @@
   "pass.hint": "Bez limitów, od teraz. Czas płynie tylko, gdy komputer jest używany.",
   "pass.active": "Bez limitów: zostało {time}",
   "pass.end": "Zakończ przepustkę",
-  "pass.needs_update": "Wymagana aktualizacja: {computers}. Przepustka odblokuje tam komputer i zdejmie limit czasu, ale limity aplikacji zostaną.",
+  "pass.needs_update": "Wymagana aktualizacja: {computers}. Przepustka odblokuje tam komputer i zdejmie limit czasu, ale limity aplikacji i zatwierdzanie nowych aplikacji zostaną.",
   "extra.preview_move": "Dozwolone dziś do {from} → {to}",
   "extra.preview_now": "Dzisiejsze godziny już minęły: komputer otworzy się teraz, do {to}.",
   "extra.move_hours": "Przesuń dozwolone godziny",

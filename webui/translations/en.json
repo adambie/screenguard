@@ -421,7 +421,7 @@
   "pass.hint": "No limits, from now. Counts down only while the computer is used.",
   "pass.active": "No limits: {time} left",
   "pass.end": "End the pass",
-  "pass.needs_update": "Needs an update on {computers}. There a pass unlocks and lifts screen time, but app limits stay.",
+  "pass.needs_update": "Needs an update on {computers}. There a pass unlocks and lifts screen time, but app limits and new-app approval stay.",
   "extra.preview_move": "Allowed today until {from} → {to}",
   "extra.preview_now": "Today’s allowed hours are over: the computer opens now, until {to}.",
   "extra.move_hours": "Move the allowed hours",

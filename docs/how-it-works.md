@@ -68,7 +68,7 @@ A **parent pass** lifts the daily limit, the allowed hours, a parent's lock, app
 
 A child can **ask for more time**, on the computer or for one app group. The request appears on the dashboard and the profile page, where you add time (the same amount or another), give a pass, or say no. One request waits at a time. (The agent offers this over D-Bus, `RequestTime` and `Extra` on `org.screenguard.Agent1`; the child's window doesn't have the button yet.)
 
-All of this ends at midnight on the child's computer. Older agents unlock for a pass but keep app limits until updated; the profile page says which computers that is.
+All of this ends at midnight on the child's computer. Older agents unlock for a pass but keep app limits and new-app approval until updated; the profile page says which computers that is.
 
 ## What the child sees
 

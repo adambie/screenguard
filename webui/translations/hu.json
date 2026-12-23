@@ -422,7 +422,7 @@
   "pass.hint": "Mostantól korlátok nélkül. Csak a gép használata közben fogy.",
   "pass.active": "Korlátok nélkül: még {time}",
   "pass.end": "Engedély befejezése",
-  "pass.needs_update": "Frissítés szükséges: {computers}. Ott az engedély felold és megszünteti az időkorlátot, de az alkalmazáskorlátok maradnak.",
+  "pass.needs_update": "Frissítés szükséges: {computers}. Ott az engedély felold és megszünteti az időkorlátot, de az alkalmazáskorlátok és az új alkalmazások jóváhagyása megmarad.",
   "extra.preview_move": "Ma engedélyezett: {from} → {to}",
   "extra.preview_now": "A mai engedélyezett idő véget ért: a gép most megnyílik, {to}-ig.",
   "extra.move_hours": "Engedélyezett órák eltolása",

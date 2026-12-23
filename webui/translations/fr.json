@@ -412,7 +412,7 @@
   "pass.hint": "Aucune limite, dès maintenant. Le temps ne s’écoule que pendant l’utilisation de l’ordinateur.",
   "pass.active": "Sans limites : encore {time}",
   "pass.end": "Terminer le laissez-passer",
-  "pass.needs_update": "Mise à jour nécessaire sur {computers}. Là, un laissez-passer déverrouille et lève le temps d’écran, mais les limites des applications restent.",
+  "pass.needs_update": "Mise à jour nécessaire sur {computers}. Là, un laissez-passer déverrouille et lève le temps d’écran, mais les limites des applications et l’approbation des nouvelles applications restent.",
   "extra.preview_move": "Autorisé aujourd’hui jusqu’à {from} → {to}",
   "extra.preview_now": "Les heures autorisées d’aujourd’hui sont passées : l’ordinateur s’ouvre maintenant, jusqu’à {to}.",
   "extra.move_hours": "Décaler les heures autorisées",
