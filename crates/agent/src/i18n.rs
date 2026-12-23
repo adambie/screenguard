@@ -370,3 +370,46 @@ pub fn notif_app_approved_title(lang: &str) -> &'static str {
         _ => "Allowed",
     }
 }
+
+/// The last warnings (#48) when time's up ends the session: room to save a game.
+pub fn notif_warning_save_body(lang: &str, remaining: i32) -> String {
+    let mins = plural_mins(lang, remaining);
+    match lang {
+        "es" => format!("Quedan {remaining} {mins} de pantalla. Guarda ahora tu partida o tu trabajo."),
+        "fr" => format!("Il reste {remaining} {mins} de temps d'écran. Enregistre ta partie ou ton travail maintenant."),
+        "de" => format!("Noch {remaining} {mins} Bildschirmzeit. Speichere jetzt dein Spiel oder deine Arbeit."),
+        "pt" => format!("Restam {remaining} {mins} de ecrã. Guarda já o teu jogo ou trabalho."),
+        "pl" => format!("Pozostało {remaining} {mins} czasu ekranu. Zapisz teraz grę lub pracę."),
+        "hu" => format!("Még {remaining} {mins} képernyőidő maradt. Mentsd el most a játékot vagy a munkát."),
+        _    => format!("{remaining} {mins} of screen time remaining. Save your game or work now."),
+    }
+}
+
+/// An app group's last warnings (#48): its apps close when the time is up.
+pub fn notif_group_warning_save_body(lang: &str, remaining: i32) -> String {
+    let mins = plural_mins(lang, remaining);
+    match lang {
+        "es" => format!("Quedan {remaining} {mins} por hoy. Guarda ahora: la app se cerrará."),
+        "fr" => format!("Il reste {remaining} {mins} aujourd'hui. Enregistre maintenant : l'app va se fermer."),
+        "de" => format!("Heute noch {remaining} {mins}. Jetzt speichern: die App wird geschlossen."),
+        "pt" => format!("Restam {remaining} {mins} por hoje. Guarda já: a app vai fechar."),
+        "pl" => format!("Na dziś zostało {remaining} {mins}. Zapisz teraz: aplikacja zostanie zamknięta."),
+        "hu" => format!("Mára még {remaining} {mins} maradt. Ments most: az alkalmazás bezárul."),
+        _    => format!("{remaining} {mins} left today. Save now: the app will close."),
+    }
+}
+
+#[cfg(test)]
+mod save_body_tests {
+    use super::*;
+
+    #[test]
+    fn save_bodies_in_every_language() {
+        for lang in ["en", "pl", "hu", "de", "es", "fr", "pt"] {
+            assert!(notif_warning_save_body(lang, 5).contains('5'), "{lang}");
+            assert!(notif_group_warning_save_body(lang, 1).contains('1'), "{lang}");
+        }
+        assert_eq!(notif_warning_save_body("pl", 5), "Pozostało 5 minut czasu ekranu. Zapisz teraz grę lub pracę.");
+        assert_eq!(notif_warning_save_body("pl", 1), "Pozostało 1 minuta czasu ekranu. Zapisz teraz grę lub pracę.");
+    }
+}

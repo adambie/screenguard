@@ -43,24 +43,29 @@ const WINDOW_CHECKS: u32 = 20;
 /// How long a window is up before the app is closed.
 const WINDOW_SETTLE: Duration = Duration::from_millis(700);
 
-/// Shows app notices (closed, parents' decisions) in order, each taking the
-/// place of the child's previous one: GNOME shows one banner at a time and holds it while the user
-/// is idle, so separate notices queue up and keep popping up long after the
-/// child stopped.
-async fn app_notices(mut rx: tokio::sync::mpsc::UnboundedReceiver<(u32, String, String)>) {
-    let mut last: HashMap<u32, u32> = HashMap::new();
-    while let Some((uid, title, body)) = rx.recv().await {
-        let replaces = last.get(&uid).copied().unwrap_or(0);
-        match crate::dbus::send_replacing_notification(uid, &title, &body, replaces).await {
-            Ok(Some(id)) => {
-                last.insert(uid, id);
-            }
-            Ok(None) => {
-                last.remove(&uid);
-            }
-            Err(e) => tracing::warn!("App limit notification failed for uid={uid}: {e}"),
-        }
+/// One app notice: (uid, title, body, style).
+type AppNotice = (u32, String, String, crate::dbus::NoticeStyle);
+
+/// Shows app notices (group warnings and extra time, closed apps, parents'
+/// decisions) in order, each taking the place of the child's previous one:
+/// GNOME shows one banner at a time and holds it while the user is idle (a
+/// critical one until dismissed), so separate notices queue up and keep
+/// popping up long after the child stopped, or are never seen.
+async fn app_notices(mut rx: tokio::sync::mpsc::UnboundedReceiver<AppNotice>) {
+    while let Some((uid, title, body, style)) = rx.recv().await {
+        crate::dbus::send_time_notice(uid, crate::dbus::TIME_CHANNEL, &title, &body, style).await;
     }
+}
+
+/// Whether a total-time warning is due at `remaining` minutes; marks what it
+/// covers in `notified`. Only one notice however many thresholds were crossed
+/// (a parent taking 20 minutes away mustn't fire 15 and 5 together); a
+/// threshold re-arms once the remaining time is back above it (extra time).
+fn due_total_warning(thresholds: &[u32], remaining: i32, notified: &mut HashSet<i32>) -> bool {
+    notified.retain(|&t| remaining <= t);
+    let crossed: Vec<i32> = thresholds.iter().map(|&t| t as i32).filter(|&t| remaining <= t && !notified.contains(&t)).collect();
+    notified.extend(&crossed);
+    !crossed.is_empty()
 }
 
 /// The next program start, or never when start events are unavailable.
@@ -156,8 +161,8 @@ pub struct HeartbeatLoop {
     /// pid → when it was first seen with a window (`WINDOW_SETTLE`).
     window_seen: HashMap<u32, Instant>,
     /// App-closed notices, shown one at a time per child (see `app_notices`).
-    app_notice_tx: tokio::sync::mpsc::UnboundedSender<(u32, String, String)>,
-    app_notice_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(u32, String, String)>>,
+    app_notice_tx: tokio::sync::mpsc::UnboundedSender<AppNotice>,
+    app_notice_rx: Option<tokio::sync::mpsc::UnboundedReceiver<AppNotice>>,
 }
 
 impl HeartbeatLoop {
@@ -477,7 +482,13 @@ impl HeartbeatLoop {
                 }
             };
             tracing::info!("uid={}: app limit — {title}: {body}", n.uid);
-            let _ = self.app_notice_tx.send((n.uid, title, body));
+            // "closes in N seconds": critical, so it shows over a full-screen game
+            let style = if matches!(n.reason, Reason::Limit) && n.closes_in > 0 {
+                crate::dbus::warning_style(0)
+            } else {
+                crate::dbus::NoticeStyle::PLAIN
+            };
+            let _ = self.app_notice_tx.send((n.uid, title, body, style));
         }
         selection.waiting_for_window
     }
@@ -501,7 +512,7 @@ impl HeartbeatLoop {
                 Decision::Dropped => continue,
             };
             tracing::info!("uid={uid}: parent decided on {app}: {decision:?}");
-            let _ = self.app_notice_tx.send((uid, title, body));
+            let _ = self.app_notice_tx.send((uid, title, body, crate::dbus::NoticeStyle::PLAIN));
         }
     }
 
@@ -552,12 +563,13 @@ impl HeartbeatLoop {
             for (group_id, left) in crate::app_limits::due_warnings(&s, in_use.get(&u.uid).unwrap_or(&no_groups), &thresholds, warned) {
                 let Some(g) = s.iter().find(|g| g.group_id == group_id) else { continue };
                 tracing::info!("uid={}: app group '{}' — {left}m left", u.uid, g.name);
-                let (uid, title, body) = (u.uid, g.name.clone(), crate::i18n::notif_group_warning_body(&u.language, left));
-                tokio::spawn(async move {
-                    if let Err(e) = crate::dbus::send_desktop_notification(uid, &title, &body).await {
-                        tracing::warn!("Group warning notification failed for uid={uid}: {e}");
-                    }
-                });
+                // the group's apps close when its time is up: the last warnings say to save
+                let body = if left <= crate::dbus::CRITICAL_WARNING_MINUTES {
+                    crate::i18n::notif_group_warning_save_body(&u.language, left)
+                } else {
+                    crate::i18n::notif_group_warning_body(&u.language, left)
+                };
+                let _ = self.app_notice_tx.send((u.uid, g.name.clone(), body, crate::dbus::warning_style(left)));
             }
             if let Some(handle) = &self.status_handle {
                 let views = crate::app_limits::group_views(&u.groups, weekday, &local, &elsewhere, &u.language);
@@ -745,9 +757,8 @@ impl HeartbeatLoop {
                             crate::i18n::notif_group_extra_body(&lang, delta),
                         );
                         tracing::info!("uid={uid}: app group '{title}' adjusted by {delta} min");
-                        tokio::spawn(async move {
-                            let _ = crate::dbus::send_desktop_notification(uid, &title, &body).await;
-                        });
+                        // takes the place of the group's last warning
+                        let _ = self.app_notice_tx.send((uid, title, body, crate::dbus::NoticeStyle::PLAIN));
                     }
                 }
 
@@ -835,9 +846,7 @@ impl HeartbeatLoop {
                             );
                             let title = crate::i18n::notif_schedule_title(&lang).to_string();
                             tokio::spawn(async move {
-                                let _ = crate::dbus::send_desktop_notification(
-                                    uid, &title, &body,
-                                ).await;
+                                crate::dbus::send_time_notice(uid, crate::dbus::TIME_CHANNEL, &title, &body, crate::dbus::NoticeStyle::PLAIN).await;
                             });
                         } else {
                             let removed = -adj_delta;
@@ -846,9 +855,7 @@ impl HeartbeatLoop {
                             );
                             let title = crate::i18n::notif_schedule_title(&lang).to_string();
                             tokio::spawn(async move {
-                                let _ = crate::dbus::send_desktop_notification(
-                                    uid, &title, &body,
-                                ).await;
+                                crate::dbus::send_time_notice(uid, crate::dbus::TIME_CHANNEL, &title, &body, crate::dbus::NoticeStyle::PLAIN).await;
                             });
                         }
                     }
@@ -1079,39 +1086,28 @@ impl HeartbeatLoop {
     }
 
     async fn fire_threshold_notifications(&mut self, uid: u32, remaining: i32) {
-        let (thresholds, language) = {
+        let (thresholds, language, preserve_tasks) = {
             let db = self.db.lock().await;
             db.get_cached_enforcement(uid)
-                .map(|e| (e.warning_thresholds, e.language))
+                .map(|e| (e.warning_thresholds, e.language, e.preserve_tasks_on_lock))
                 .unwrap_or_default()
         };
-
         let notified = self.notified_thresholds.entry(uid).or_default();
-
-        // Fire for each threshold we've crossed but haven't notified yet.
-        let mut to_notify: Vec<i32> = thresholds
-            .iter()
-            .map(|&t| t as i32)
-            .filter(|&t| remaining <= t && !notified.contains(&t))
-            .collect();
-        to_notify.sort_unstable_by(|a, b| b.cmp(a)); // highest first
-
-        for t in to_notify {
-            notified.insert(t);
-            tracing::info!("uid={uid}: warning threshold reached — {remaining}m remaining");
-            let title = crate::i18n::notif_warning_title(&language).to_string();
-            let body = crate::i18n::notif_warning_body(&language, remaining);
-            tokio::spawn(async move {
-                if let Err(e) = crate::dbus::send_desktop_notification(
-                    uid, &title, &body,
-                ).await {
-                    tracing::warn!("Warn notification failed for uid={uid}: {e}");
-                }
-            });
+        if !due_total_warning(&thresholds, remaining, notified) {
+            return;
         }
-
-        // If remaining went back up past a threshold, un-arm it so it can fire again.
-        notified.retain(|&t| remaining <= t);
+        tracing::info!("uid={uid}: warning threshold reached — {remaining}m remaining");
+        let title = crate::i18n::notif_warning_title(&language).to_string();
+        // the last warnings say to save when time's up will end the session
+        let body = if remaining <= crate::dbus::CRITICAL_WARNING_MINUTES && !preserve_tasks {
+            crate::i18n::notif_warning_save_body(&language, remaining)
+        } else {
+            crate::i18n::notif_warning_body(&language, remaining)
+        };
+        let style = crate::dbus::warning_style(remaining);
+        tokio::spawn(async move {
+            crate::dbus::send_time_notice(uid, crate::dbus::TIME_CHANNEL, &title, &body, style).await;
+        });
     }
 
     async fn send_heartbeat(
@@ -1692,3 +1688,30 @@ mod tests {
         assert_eq!(payload.users[0].local_uid, 1000);
     }
 }
+
+#[cfg(test)]
+mod total_warning_tests {
+    use super::due_total_warning;
+    use std::collections::HashSet;
+
+    #[test]
+    fn one_notice_per_crossing_and_re_arms_after_extra_time() {
+        let th = [15, 5, 1];
+        let mut n = HashSet::new();
+        assert!(!due_total_warning(&th, 20, &mut n));
+        assert!(due_total_warning(&th, 15, &mut n));
+        assert!(!due_total_warning(&th, 14, &mut n));
+        assert!(due_total_warning(&th, 5, &mut n));
+        assert!(due_total_warning(&th, 1, &mut n));
+        assert!(!due_total_warning(&th, 0, &mut n));
+        // a parent takes 17 of 20 minutes away: one notice, not 15 and 5 together
+        let mut n = HashSet::new();
+        assert!(due_total_warning(&th, 3, &mut n));
+        assert!(!due_total_warning(&th, 2, &mut n));
+        assert!(due_total_warning(&th, 1, &mut n));
+        // extra time re-arms the 5 minute warning
+        assert!(!due_total_warning(&th, 10, &mut n));
+        assert!(due_total_warning(&th, 5, &mut n));
+    }
+}
+

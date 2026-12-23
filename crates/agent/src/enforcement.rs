@@ -169,10 +169,13 @@ pub async fn execute_lock(
         } else {
             crate::i18n::notif_lock_title(&language)
         };
-        let _ = crate::dbus::send_desktop_notification(
+        // critical (#48), and in place of the last warning so it isn't queued behind it
+        crate::dbus::send_time_notice(
             uid,
+            crate::dbus::TIME_CHANNEL,
             title,
             crate::i18n::notif_lock_body(&language),
+            crate::dbus::warning_style(0),
         ).await;
         tokio::time::sleep(std::time::Duration::from_secs(4)).await;
     }

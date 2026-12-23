@@ -664,10 +664,67 @@ pub async fn send_desktop_notification(uid: u32, summary: &str, body: &str) -> R
     Ok(())
 }
 
+/// How a notification asks for attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoticeStyle {
+    /// Critical: GNOME shows it over full-screen apps (games, videos) and keeps
+    /// it until dismissed; normal banners are hidden there.
+    pub critical: bool,
+    /// A sound theme name; GNOME plays nothing unless the notification asks.
+    pub sound: Option<&'static str>,
+}
+
+impl NoticeStyle {
+    pub const PLAIN: NoticeStyle = NoticeStyle { critical: false, sound: None };
+}
+
+/// Warnings this close to the end (#48): critical, so a child in a full-screen
+/// game sees them and has time to save. Earlier ones: a normal banner.
+pub const CRITICAL_WARNING_MINUTES: i32 = 5;
+
+/// The style of a "N minutes left" warning (total or an app group) and of the
+/// lock notice (0 minutes).
+pub fn warning_style(minutes_left: i32) -> NoticeStyle {
+    if minutes_left <= CRITICAL_WARNING_MINUTES {
+        NoticeStyle { critical: true, sound: Some("dialog-warning") }
+    } else {
+        NoticeStyle { critical: false, sound: Some("message-new-instant") }
+    }
+}
+
+/// Last notice per (uid, channel). Held across the send, so two notices of one
+/// channel can't both replace the same predecessor.
+static TIME_NOTICES: std::sync::LazyLock<tokio::sync::Mutex<HashMap<(u32, String), u32>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The one channel for a child's time notices: total and app-group warnings,
+/// extra time, apps closing, the lock. One channel, because a critical notice
+/// stays until dismissed and would hold back a notice of any other channel.
+pub const TIME_CHANNEL: &str = "time";
+
+/// Notices of one `channel` replace each other (#48): GNOME holds a banner
+/// until the user moves the mouse or types, so separate warnings queued up
+/// behind the first one and were never seen, and a critical one stays until
+/// dismissed, so "time added" must take its place.
+pub async fn send_time_notice(uid: u32, channel: &str, summary: &str, body: &str, style: NoticeStyle) {
+    let mut last = TIME_NOTICES.lock().await;
+    let key = (uid, channel.to_string());
+    let replaces = last.get(&key).copied().unwrap_or(0);
+    match send_notification(uid, summary, body, replaces, style).await {
+        Ok(Some(id)) => {
+            last.insert(key, id);
+        }
+        Ok(None) => {
+            last.remove(&key);
+        }
+        Err(e) => tracing::warn!("Screen time notification failed for uid={uid}: {e}"),
+    }
+}
+
 /// Like `send_desktop_notification`, but closing the notification `replaces`
 /// (0: none) first and returning the new one's id, so a run of notices about
 /// the same thing shows only the latest instead of queueing up behind each other.
-pub async fn send_replacing_notification(uid: u32, summary: &str, body: &str, replaces: u32) -> Result<Option<u32>> {
+pub async fn send_notification(uid: u32, summary: &str, body: &str, replaces: u32, style: NoticeStyle) -> Result<Option<u32>> {
     let socket = format!("/run/user/{uid}/bus");
     if !std::path::Path::new(&socket).exists() {
         tracing::debug!("No session bus for uid={uid}, skipping notification");
@@ -680,6 +737,8 @@ pub async fn send_replacing_notification(uid: u32, summary: &str, body: &str, re
         .arg(summary)
         .arg(body)
         .arg(replaces.to_string())
+        .arg(if style.critical { "critical" } else { "normal" })
+        .arg(style.sound.unwrap_or(""))
         .env_clear()
         .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path=/run/user/{uid}/bus"))
         .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
@@ -701,16 +760,32 @@ pub async fn send_replacing_notification(uid: u32, summary: &str, body: &str, re
 /// first rather than updated in place: GNOME shows no new banner for an update
 /// of a notification whose banner was already shown, but closing it also takes
 /// it out of the banner queue, so a run of notices never piles up.
-pub async fn notify_as_current_user(summary: &str, body: &str, previous: u32) -> Result<u32> {
+pub async fn notify_as_current_user(summary: &str, body: &str, previous: u32, style: NoticeStyle) -> Result<u32> {
     let conn = zbus::Connection::session().await?;
     let proxy = NotificationsProxy::new(&conn).await?;
     if previous != 0 {
         let _ = proxy.close_notification(previous).await; // already gone: fine
     }
-    let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
-    Ok(proxy
-        .notify("ScreenGuard", 0, "dialog-information", summary, body, &[], hints, 5000)
-        .await?)
+    let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+    // urgency: 1 normal, 2 critical (freedesktop notification spec)
+    hints.insert("urgency", zbus::zvariant::Value::U8(if style.critical { 2 } else { 1 }));
+    if let Some(sound) = style.sound {
+        hints.insert("sound-name", zbus::zvariant::Value::from(sound));
+    }
+    let (icon, timeout) = if style.critical { ("dialog-warning", 0) } else { ("dialog-information", 5000) };
+    Ok(proxy.notify("ScreenGuard", 0, icon, summary, body, &[], hints, timeout).await?)
+}
+
+/// The `--notify` helper's style arguments: `critical`/`normal` and a sound name.
+pub fn parse_notice_style(urgency: Option<&str>, sound: Option<&str>) -> NoticeStyle {
+    NoticeStyle {
+        critical: urgency == Some("critical"),
+        sound: match sound {
+            Some("dialog-warning") => Some("dialog-warning"),
+            Some("message-new-instant") => Some("message-new-instant"),
+            _ => None,
+        },
+    }
 }
 
 /// Graphical sessions of real users (not the login screen's): (uid, user name, session id).
@@ -766,6 +841,30 @@ trait Notifications {
     ) -> zbus::Result<u32>;
 
     fn close_notification(&self, id: u32) -> zbus::Result<()>;
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn last_five_minutes_are_critical_with_a_warning_sound() {
+        assert_eq!(warning_style(15), NoticeStyle { critical: false, sound: Some("message-new-instant") });
+        assert_eq!(warning_style(6), NoticeStyle { critical: false, sound: Some("message-new-instant") });
+        for m in [5, 1, 0] {
+            assert_eq!(warning_style(m), NoticeStyle { critical: true, sound: Some("dialog-warning") });
+        }
+    }
+
+    #[test]
+    fn helper_style_arguments_round_trip() {
+        for style in [NoticeStyle::PLAIN, warning_style(15), warning_style(1)] {
+            let urgency = if style.critical { "critical" } else { "normal" };
+            assert_eq!(parse_notice_style(Some(urgency), Some(style.sound.unwrap_or(""))), style);
+        }
+        // an agent before #48 passes neither
+        assert_eq!(parse_notice_style(None, None), NoticeStyle::PLAIN);
+    }
 }
 
 #[cfg(test)]
