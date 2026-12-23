@@ -50,6 +50,17 @@ struct Shared {
 
 struct AgentIface {
     shared: Arc<Mutex<Shared>>,
+    db: Arc<Mutex<crate::db::Db>>,
+}
+
+/// The calling connection's uid, from the bus: never taken from an argument,
+/// so one child can't read another's data.
+async fn caller_uid(hdr: &zbus::message::Header<'_>, conn: &Connection) -> zbus::fdo::Result<u32> {
+    let sender = hdr.sender().ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?;
+    zbus::fdo::DBusProxy::new(conn)
+        .await?
+        .get_connection_unix_user(zbus::names::BusName::Unique(sender.to_owned()))
+        .await
 }
 
 #[interface(name = "org.screenguard.Agent1")]
@@ -90,13 +101,23 @@ impl AgentIface {
         #[zbus(header)] hdr: zbus::message::Header<'_>,
         #[zbus(connection)] conn: &Connection,
     ) -> zbus::fdo::Result<String> {
-        let sender = hdr.sender().ok_or_else(|| zbus::fdo::Error::Failed("no sender".into()))?;
-        let uid = zbus::fdo::DBusProxy::new(conn)
-            .await?
-            .get_connection_unix_user(zbus::names::BusName::Unique(sender.to_owned()))
-            .await?;
+        let uid = caller_uid(&hdr, conn).await?;
         let s = self.shared.lock().await;
         serde_json::to_string(&child_usage(s.per_uid.get(&uid))).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+    }
+
+    /// The calling user's last 7 days on this computer as JSON
+    /// (`common::usage_history::UsageHistory`), for the window's week graph.
+    async fn history(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+    ) -> zbus::fdo::Result<String> {
+        let uid = caller_uid(&hdr, conn).await?;
+        let now = child_usage(self.shared.lock().await.per_uid.get(&uid));
+        let today = chrono::Local::now().date_naive();
+        let h = crate::usage_history::read(&*self.db.lock().await, uid, today, &now);
+        serde_json::to_string(&h).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
 }
 
@@ -154,7 +175,7 @@ impl Handle {
     }
 }
 
-pub async fn start(server_url: String) -> Result<Handle> {
+pub async fn start(server_url: String, db: Arc<Mutex<crate::db::Db>>) -> Result<Handle> {
     let shared = Arc::new(Mutex::new(Shared {
         per_uid: HashMap::new(),
         server_url,
@@ -163,7 +184,7 @@ pub async fn start(server_url: String) -> Result<Handle> {
     let conn = Connection::system().await?;
     conn.request_name("org.screenguard.Agent").await?;
     conn.object_server()
-        .at("/org/screenguard/Agent", AgentIface { shared: shared.clone() })
+        .at("/org/screenguard/Agent", AgentIface { shared: shared.clone(), db })
         .await?;
 
     Ok(Handle { shared, _conn: conn })
