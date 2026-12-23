@@ -15,7 +15,7 @@ A small server keeps the rules; an agent on each child's computer enforces them,
 
 **Contents**
 
-- **[Features](#features)** — [screen time](#screen-time-today) · [limits and time windows](#daily-limits-and-time-windows) · [apps and games](#apps-and-games) · [new apps](#blocking-new-apps) · [web pages](#web-pages) · [reports](#app-usage-reports)
+- **[Features](#features)** — [screen time](#screen-time-today) · [limits and time windows](#daily-limits-and-time-windows) · [apps and games](#apps-and-games) · [new apps](#blocking-new-apps) · [web pages](#web-pages) · [reports](#app-usage-reports) · [what the child sees](#what-the-child-sees)
 - **[Getting started](#getting-started)** — [install the server](#1-install-the-server) · [install the agent](#2-install-the-agent-on-the-childs-computer) · [first setup](#3-set-up-in-the-web-ui)
 - **[Architecture](#architecture)** and [more documentation](#more-documentation)
 
@@ -88,6 +88,17 @@ Which apps each child used and for how long — per day, per week or in total, s
 </picture>
 
 App time counts while an app is open and the child is active at the computer. Only apps from the desktop menu are named — never window titles, files or web addresses. What exactly the agent reports is listed in [How it works](docs/how-it-works.md#what-the-agent-does-on-your-machine).
+
+## What the child sees
+
+On the child's computer the agent puts a ScreenGuard icon in the panel, with the time left next to it where the desktop allows. It turns amber at 15 minutes and red in the last minutes. Warnings appear before time runs out; the last ones, at 5 and 1 minute, stay on screen, show over full-screen games and play a sound, so there is time to save.
+
+A click on the icon, or **Show my time** in its menu, opens a small window with today's time left, when the allowed hours end, and a card per app group or app. A click on any card shows its last 7 days on this computer, with the limit and the most used apps of a group. The child picks which counters to show and light or dark in the window's own settings; they change only what the child sees, never a limit.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/child-window-dark.png">
+  <img src="docs/screenshots/child-window-light.png" alt="The child's window: 51 minutes left of 2 hours today, Games 34 minutes left, Web browsers 38 minutes left; next to it the Games group's last 7 days as bars against its daily limit, with Minecraft, SuperTuxKart and Chess as the most used apps">
+</picture>
 
 ---
 

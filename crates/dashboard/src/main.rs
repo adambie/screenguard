@@ -315,7 +315,7 @@ fn render_week(w: &DashboardWindow, m: &Model) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
 
-    // `--demo <file.json> [--settings] [--history <file.json> --week <key>]`:
+    // `--demo <file.json> [--settings] [--history <file.json> --week <key>] [--name <n>]`:
     // show a saved `ChildUsage` (and `UsageHistory`) without the agent, for
     // screenshots and design work.
     let args: Vec<String> = std::env::args().collect();
@@ -340,7 +340,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         w.set_version(env!("SCREENGUARD_VERSION").into());
         w.set_show_settings(args.iter().any(|a| a == "--settings"));
         w.set_show_week(m.week_key.is_some());
-        render(&w, &m, "Ola");
+        render(&w, &m, &arg("--name").unwrap_or_else(|| "Ola".into()));
         w.run()?;
         return Ok(());
     }
