@@ -1,12 +1,17 @@
-# The dashboard (#48) links fontconfig; the musl targets need nothing extra.
+# The dashboard (#48) is built for the *-linux-gnu targets (the other binaries
+# are static musl) and links fontconfig. Pinned to cross's 0.2.5 images
+# (Ubuntu 16.04, glibc 2.23): built on the default 24.04 image the window needs
+# glibc 2.35 and wouldn't start on Ubuntu 20.04 or Debian 11; built here it
+# needs 2.16. For aarch64, .cargo/config.toml points pkg-config at arm64.
 [target.x86_64-unknown-linux-gnu]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-gnu:0.2.5"
 pre-build = [
-    "dpkg --add-architecture $CROSS_DEB_ARCH",
-    "apt-get update && apt-get install -y --no-install-recommends libfontconfig1-dev:$CROSS_DEB_ARCH",
+    "apt-get update && apt-get install -y --no-install-recommends libfontconfig1-dev",
 ]
 
 [target.aarch64-unknown-linux-gnu]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu:0.2.5"
 pre-build = [
-    "dpkg --add-architecture $CROSS_DEB_ARCH",
-    "apt-get update && apt-get install -y --no-install-recommends libfontconfig1-dev:$CROSS_DEB_ARCH",
+    "dpkg --add-architecture arm64",
+    "apt-get update && apt-get install -y --no-install-recommends libfontconfig1-dev:arm64",
 ]

@@ -44,7 +44,7 @@ jobs:
 
       # The dashboard window (#48) loads the desktop's Wayland/X11 libraries at run
       # time, which a static musl binary can't: it's built for the glibc target in
-      # cross's old-glibc image (Cross.toml adds fontconfig), with the size-optimised
+      # cross's old-glibc image (pinned in Cross.toml, which adds fontconfig), with the size-optimised
       # `dashboard` profile from Cargo.toml.
       - name: Build dashboard
         run: cross build --profile dashboard -p dashboard --target ${MATRIX_TARGET/musl/gnu}
