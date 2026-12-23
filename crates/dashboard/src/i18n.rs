@@ -56,7 +56,7 @@ fn row(k: K) -> [&'static str; 7] {
         ScreenTimeToday => ["Screen time today", "Czas przed ekranem dziś", "Mai képernyőidő", "Bildschirmzeit heute", "Tiempo de pantalla hoy", "Temps d'écran aujourd'hui", "Tempo de ecrã hoje"],
         Left => ["{t} left", "Zostało {t}", "Még {t}", "Noch {t}", "Quedan {t}", "Encore {t}", "Restam {t}"],
         LeftShort => ["left", "zostało", "maradt", "übrig", "quedan", "restant", "restam"],
-        UsedOf => ["Used {u} of {l}", "Wykorzystano {u} z {l}", "{u} / {l} felhasználva", "{u} von {l} genutzt", "Usado {u} de {l}", "{u} utilisées sur {l}", "Usado {u} de {l}"],
+        UsedOf => ["Used {u} of {l}", "Wykorzystano {u} z {l}", "{u} / {l} felhasználva", "{u} von {l} genutzt", "Usado {u} de {l}", "Utilisé : {u} sur {l}", "Usado {u} de {l}"],
         UsedToday => ["Used {u} today", "Dziś {u}", "Ma {u}", "Heute {u} genutzt", "Hoy {u}", "{u} aujourd'hui", "Hoje {u}"],
         UsedShort => ["used", "dziś", "ma", "genutzt", "usado", "utilisé", "usado"],
         NoLimitToday => ["No time limit today", "Dziś bez limitu czasu", "Ma nincs időkorlát", "Heute kein Zeitlimit", "Hoy sin límite de tiempo", "Pas de limite aujourd'hui", "Hoje sem limite de tempo"],

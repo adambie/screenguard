@@ -427,11 +427,11 @@ mod save_body_tests {
 /// allowed, so no "today", and nothing about closing, as it never showed (#48).
 pub fn notif_app_block_list_title(lang: &str, app: &str) -> String {
     match lang {
-        "es" => format!("{app} está bloqueada"),
-        "fr" => format!("{app} est bloquée"),
+        "es" => format!("La app {app} está bloqueada"),
+        "fr" => format!("L'app {app} est bloquée"),
         "de" => format!("{app} ist gesperrt"),
-        "pt" => format!("{app} está bloqueada"),
-        // "Aplikacja": the verb then agrees whatever the app's name
+        "pt" => format!("A app {app} está bloqueada"),
+        // "Aplikacja" / "la app": the verb then agrees whatever the app's name
         "pl" => format!("Aplikacja {app} jest zablokowana"),
         "hu" => format!("{app} le van tiltva"),
         _ => format!("{app} is blocked"),
