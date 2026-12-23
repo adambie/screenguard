@@ -436,7 +436,8 @@ pub async fn use_pass(pool: &DbPool, profile_id: Uuid, agent_user_id: Uuid, date
 }
 
 /// An agent's own total of pass time for a day, sent after it was offline. Like
-/// the usage total it is a snapshot, so only what is new gets booked.
+/// the usage total it is a snapshot, so only what is new gets booked. Call it
+/// before the usage total of the same report is reconciled.
 pub async fn reconcile_pass(pool: &DbPool, profile_id: Uuid, agent_user_id: Uuid, date: &str, total: i64) -> Result<()> {
     let booked: Option<i64> = sqlx::query_scalar("SELECT CAST(seconds AS BIGINT) FROM pass_usage WHERE agent_user_id = $1 AND date = $2")
         .bind(agent_user_id.to_string())
@@ -447,6 +448,10 @@ pub async fn reconcile_pass(pool: &DbPool, profile_id: Uuid, agent_user_id: Uuid
     if new <= 0 {
         return Ok(());
     }
+    // This time is left out of the day, so it has to be in the usage total
+    // first: the server's total can be ahead of the agent's, and then the
+    // reconcile would not add it.
+    db::add_usage_seconds(pool, agent_user_id, date, new).await?;
     sqlx::query(
         "INSERT INTO pass_usage (agent_user_id, date, seconds) VALUES ($1,$2,$3)
          ON CONFLICT (agent_user_id, date) DO UPDATE SET seconds = excluded.seconds",

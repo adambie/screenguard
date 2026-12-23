@@ -338,10 +338,10 @@ async fn handle_agent_message(
                 if let Some(au) = db::get_agent_user(&state.db, agent_id, entry.local_uid).await? {
                     // entry.used_seconds is the agent's whole cumulative total for the
                     // day (a snapshot), not a delta — reconcile, don't add (#13).
-                    db::reconcile_usage_seconds(&state.db, au.id, &date_str, entry.used_seconds as i64).await?;
                     if let (Some(profile_id), true) = (au.profile_id, entry.pass_seconds > 0) {
                         crate::extra::reconcile_pass(&state.db, profile_id, au.id, &date_str, entry.pass_seconds as i64).await?;
                     }
+                    db::reconcile_usage_seconds(&state.db, au.id, &date_str, entry.used_seconds as i64).await?;
                 }
             }
         }

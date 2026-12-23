@@ -361,12 +361,26 @@ async fn pass_time_used_offline_is_booked_once() {
     give_pass(&c.pool, c.profile, 10, now).await.unwrap();
     c.heartbeat(60, now).await;
     // the agent reports its totals after being offline: 400 s used, 300 s of them on the pass
-    db::reconcile_usage_seconds(&c.pool, c.agent_user, TODAY, 400).await.unwrap();
     for _ in 0..2 {
         reconcile_pass(&c.pool, c.profile, c.agent_user, TODAY, 300).await.unwrap();
+        db::reconcile_usage_seconds(&c.pool, c.agent_user, TODAY, 400).await.unwrap();
     }
     let d = c.day(now).await;
     assert_eq!((d.pass_remaining_seconds, d.used_minutes), (300, 1));
+}
+
+/// The server's total can be ahead of the agent's (a reinstalled agent starts
+/// from zero). Pass time reported then must not give the child time back.
+#[tokio::test]
+async fn offline_pass_time_never_lowers_what_was_used() {
+    let c = child(false).await;
+    let now = at(15, 0);
+    c.use_minutes(100).await;
+    give_pass(&c.pool, c.profile, 10, now).await.unwrap();
+    reconcile_pass(&c.pool, c.profile, c.agent_user, TODAY, 300).await.unwrap();
+    db::reconcile_usage_seconds(&c.pool, c.agent_user, TODAY, 300).await.unwrap();
+    let d = c.day(now).await;
+    assert_eq!((d.pass_remaining_seconds, d.used_minutes), (300, 100));
 }
 
 // ── requests ─────────────────────────────────────────────────────────────────
