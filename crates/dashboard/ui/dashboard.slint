@@ -88,6 +88,37 @@ export struct WeekData {
     footnote: string,
 }
 
+export struct AskButtonData {
+    visible: bool,
+    enabled: bool,
+    primary: bool,
+    label: string,
+}
+
+export struct BannerData {
+    visible: bool,
+    tone: int,
+    title: string,
+    body: string,
+}
+
+export struct TargetData {
+    key: string,
+    name: string,
+    left: string,
+}
+
+export struct ClosedData {
+    id: string,
+    name: string,
+    status: string,
+    // 0 none, 1 ask to allow, 2 ask for time
+    action: int,
+    action-label: string,
+    group-id: string,
+    waiting: bool,
+}
+
 export struct ChoiceData {
     key: string,
     label: string,
@@ -114,6 +145,7 @@ component Glyph inherits Rectangle {
             : kind == 1 ? "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"
             : kind == 2 ? "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"
             : kind == 4 ? "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM12 7v5l3 2"
+            : kind == 5 ? "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM5.6 5.6l12.8 12.8"
             : "M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5l8-4.5M12 12v9";
     }
 }
@@ -200,6 +232,73 @@ component WeekBar inherits VerticalLayout {
         color: bar.today ? Theme.accent-text : Theme.soft;
         horizontal-alignment: center;
         overflow: elide;
+    }
+}
+
+// A full-width or compact button: blue (primary), outlined, or greyed out.
+component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: true;
+    in property <bool> enabled: true;
+    in property <length> font-size: 14px;
+    callback clicked;
+    min-height: 44px;
+    border-radius: Theme.radius;
+    background: !enabled ? Theme.inset : primary ? (ta.has-hover ? #1d4ed8 : Theme.accent) : (ta.has-hover ? Theme.inset : Theme.card);
+    border-width: primary && enabled ? 0px : 1px;
+    border-color: fs.has-focus ? Theme.accent : Theme.border;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if enabled { clicked(); } }
+    forward-focus: fs;
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" { clicked(); return accept; }
+            return reject;
+        }
+    }
+    Rectangle {
+        border-radius: Theme.radius;
+        border-width: fs.has-focus && primary ? 2px : 0px;
+        border-color: Theme.text;
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text {
+            text: root.text;
+            font-size: root.font-size;
+            font-weight: 600;
+            color: !enabled ? Theme.soft : primary ? white : Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// The wait for an answer, or the answer, under the ring.
+component Banner inherits Rectangle {
+    in property <BannerData> data;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    property <color> ink: Theme.tone-text(data.tone);
+    background: data.tone == 4 ? Theme.card : Theme.dark ? Theme.inset : data.tone == 1 ? #f0fdf4 : data.tone == 2 ? #fffbeb : #eff6ff;
+    border-color: data.tone == 4 ? Theme.border : Theme.tone-color(data.tone);
+    accessible-role: text;
+    accessible-label: data.title + ". " + data.body;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 4px;
+        Text { text: data.title; font-size: 15px; font-weight: 700; color: data.tone == 4 ? Theme.text : ink; wrap: word-wrap; }
+        if data.body != "": Text { text: data.body; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
     }
 }
 
@@ -548,6 +647,37 @@ export component DashboardWindow inherits Window {
     callback open-week(string);
     callback close-week();
 
+    // asking the parents
+    in property <AskButtonData> ask-button;
+    in property <BannerData> banner;
+    in property <string> closed-title;
+    in property <string> closed-names;
+    in-out property <bool> show-ask: false;
+    in-out property <bool> show-closed: false;
+    in property <[TargetData]> ask-targets;
+    in property <int> ask-target;
+    in property <[string]> ask-amounts;
+    in property <int> ask-amount;
+    in property <string> ask-send;
+    in property <bool> ask-busy;
+    in property <string> ask-message;
+    in property <[ClosedData]> closed-apps;
+    in property <string> closed-message;
+    in property <string> s-ask-more;
+    in property <string> s-ask-sub;
+    in property <string> s-more-for;
+    in property <string> s-how-much;
+    in property <string> s-ask-hint;
+    in property <string> s-closed-today;
+    in property <string> s-closed-sub;
+    in property <string> s-closed-hint;
+    callback open-ask(string);
+    callback pick-target(int);
+    callback pick-amount(int);
+    callback send-time();
+    callback ask-app(string);
+    callback close-ask();
+
     // settings
     in-out property <bool> show-settings: false;
     in property <bool> chosen-mode;
@@ -564,11 +694,16 @@ export component DashboardWindow inherits Window {
     callback set-open-at-login(bool);
     callback set-theme(int);
 
-    property <bool> sub-view: show-settings || show-week;
+    property <bool> sub-view: show-settings || show-week || show-ask || show-closed;
     function go-back() {
-        if show-week {
+        if show-ask {
+            show-ask = false;
+            close-ask();
+        } else if show-week {
             show-week = false;
             close-week();
+        } else if show-closed {
+            show-closed = false;
         } else {
             show-settings = false;
         }
@@ -613,13 +748,13 @@ export component DashboardWindow inherits Window {
                     alignment: center;
                     horizontal-stretch: 1;
                     Text {
-                        text: show-week ? week.title : show-settings ? s-settings : greeting;
+                        text: show-ask ? s-ask-more : show-closed ? s-closed-today : show-week ? week.title : show-settings ? s-settings : greeting;
                         font-size: 15px;
                         font-weight: 600;
                         color: Theme.text;
                         overflow: elide;
                     }
-                    if !show-settings: Text { text: show-week ? s-last-7-days : date-line; font-size: 12px; color: Theme.muted; }
+                    if !show-settings: Text { text: show-ask ? s-ask-sub : show-closed ? s-closed-sub : show-week ? s-last-7-days : date-line; font-size: 12px; color: Theme.muted; overflow: elide; }
                 }
                 if !sub-view: IconButton {
                     label: s-settings;
@@ -656,6 +791,13 @@ export component DashboardWindow inherits Window {
                     hint: s-show-week;
                     clicked => { open-week("total"); keys.focus(); }
                 }
+                if !offline && banner.visible: Banner { data: banner; }
+                if !offline && ask-button.visible: Button {
+                    text: ask-button.label;
+                    primary: ask-button.primary;
+                    enabled: ask-button.enabled;
+                    clicked => { open-ask(""); keys.focus(); }
+                }
                 if !offline: VerticalLayout {
                     spacing: 12px;
                     for r in rows: CounterCard {
@@ -663,6 +805,35 @@ export component DashboardWindow inherits Window {
                         clickable: can-open;
                         hint: s-show-week;
                         clicked => { open-week(r.key); keys.focus(); }
+                    }
+                }
+                if !offline && closed-title != "": ClickCard {
+                    clickable: true;
+                    hint: s-closed-today;
+                    accessible-label: closed-title;
+                    clicked => { show-closed = true; keys.focus(); }
+                    HorizontalLayout {
+                        padding: 14px;
+                        padding-left: 16px;
+                        spacing: 10px;
+                        Glyph { kind: 5; }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text { text: closed-title; font-size: 14px; font-weight: 600; color: Theme.text; overflow: elide; }
+                            Text { text: closed-names; font-size: 12px; color: Theme.muted; overflow: elide; }
+                        }
+                        Path {
+                            width: 16px;
+                            height: 16px;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            stroke: Theme.muted;
+                            stroke-width: 2px;
+                            fill: transparent;
+                            commands: "M9 6l6 6l-6 6";
+                        }
                     }
                 }
                 if !offline && nothing-chosen: Text {
@@ -760,6 +931,104 @@ export component DashboardWindow inherits Window {
                     color: Theme.muted;
                     wrap: word-wrap;
                 }
+            }
+        }
+
+        // ask for more time
+        if show-ask: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                alignment: start;
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        padding-top: 14px;
+                        padding-bottom: 8px;
+                        spacing: 2px;
+                        Caption { text: s-more-for; }
+                        for t[i] in ask-targets: RadioOption {
+                            text: t.name;
+                            detail: t.left;
+                            checked: i == ask-target;
+                            toggled => { pick-target(i); }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+                        Caption { text: s-how-much; }
+                        Segmented {
+                            height: 40px;
+                            items: ask-amounts;
+                            selected: ask-amount;
+                            picked(i) => { pick-amount(i); }
+                        }
+                    }
+                }
+                Text { text: s-ask-hint; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
+                if ask-message != "": Text { text: ask-message; font-size: 13px; font-weight: 600; color: Theme.danger-text; wrap: word-wrap; }
+                Button {
+                    text: ask-send;
+                    enabled: !ask-busy;
+                    clicked => { send-time(); }
+                }
+            }
+        }
+
+        // apps closed today
+        if show-closed: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                alignment: start;
+                if closed-message != "": Text { text: closed-message; font-size: 13px; font-weight: 600; color: Theme.accent-text; wrap: word-wrap; }
+                Card {
+                    VerticalLayout {
+                        padding-left: 16px;
+                        padding-right: 12px;
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        for c[i] in closed-apps: VerticalLayout {
+                            if i > 0: Rectangle { height: 1px; background: Theme.inset; }
+                            HorizontalLayout {
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: c.name; font-size: 14px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                    Text { text: c.status; font-size: 12px; color: c.waiting ? Theme.warn-text : Theme.muted; wrap: word-wrap; }
+                                }
+                                if c.action == 0: Text {
+                                    text: c.action-label;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    color: Theme.warn-text;
+                                    vertical-alignment: center;
+                                }
+                                if c.action != 0: VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: c.action-label;
+                                        primary: c.action == 1;
+                                        font-size: 13px;
+                                        min-height: 40px;
+                                        clicked => {
+                                            if c.action == 1 { ask-app(c.id); } else { show-closed = false; open-ask(c.group-id); keys.focus(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Text { text: s-closed-hint; font-size: 12px; color: Theme.muted; wrap: word-wrap; }
             }
         }
 

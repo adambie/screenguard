@@ -69,22 +69,34 @@ pub async fn set_mode(pool: &DbPool, profile_id: Uuid, on: bool) -> Result<()> {
     Ok(())
 }
 
-/// A new app was started: record it (a notice for the parents) and put it into
-/// the Blocked group. An app that is already known is left alone. Returns true
-/// if it was new.
+/// The child asks to allow an app: a new one (record it, a notice for the
+/// parents, and into the Blocked group), or one already in the Blocked group
+/// (a notice again; deciding takes it out or keeps it there). Agents from
+/// 0.10.36 send this only when the child presses "Ask"; older ones on the
+/// first start of a new app. Returns true if there is a new notice.
 pub async fn request(pool: &DbPool, profile_id: Uuid, app_id: &str) -> Result<bool> {
-    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_approvals WHERE profile_id = $1 AND app_id = $2")
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM app_approvals WHERE profile_id = $1 AND app_id = $2")
         .bind(profile_id.to_string())
         .bind(app_id)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await?;
-    if exists > 0 {
-        return Ok(false);
-    }
     let now = Utc::now().timestamp();
+    let blocked = in_blocked(pool, profile_id, app_id).await?;
+    if let Some(status) = status {
+        if status == "pending" || !blocked {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE app_approvals SET status = 'pending', requested_at = $1, decided_at = NULL WHERE profile_id = $2 AND app_id = $3")
+            .bind(now)
+            .bind(profile_id.to_string())
+            .bind(app_id)
+            .execute(pool)
+            .await?;
+        return Ok(true);
+    }
     // an app of Tools or System opens without asking: newer agents don't ask
     // for it, older ones do — allow it at once, no notice for the parents
-    if opens_without_asking(pool, profile_id, app_id).await? {
+    if !blocked && opens_without_asking(pool, profile_id, app_id).await? {
         sqlx::query("INSERT INTO app_approvals (profile_id, app_id, status, requested_at, decided_at) VALUES ($1, $2, 'approved', $3, $3)")
             .bind(profile_id.to_string())
             .bind(app_id)
@@ -101,6 +113,14 @@ pub async fn request(pool: &DbPool, profile_id: Uuid, app_id: &str) -> Result<bo
         .await?;
     set_blocked(pool, profile_id, app_id, true).await?;
     Ok(true)
+}
+
+/// Whether the profile's Blocked group holds the app now.
+async fn in_blocked(pool: &DbPool, profile_id: Uuid, app_id: &str) -> Result<bool> {
+    let Some(blocked) = crate::app_groups::blocked_group(pool, profile_id).await? else { return Ok(false) };
+    let groups = crate::app_groups::list_groups(pool, profile_id).await?;
+    let categories = crate::app_usage::app_categories(pool, app_id).await?;
+    Ok(crate::app_groups::group_of(&groups, app_id, &categories) == Some(blocked.as_str()))
 }
 
 /// Whether the app's group (from its catalog categories) opens without asking.
@@ -293,6 +313,29 @@ mod tests {
         assert!(config(&pool, profile).await.unwrap().is_none());
         set_mode(&pool, profile, true).await.unwrap();
         assert!(config(&pool, profile).await.unwrap().unwrap().approved.contains(&"flatpak:org.example.App".to_string()));
+    }
+
+    #[tokio::test]
+    async fn asking_for_a_blocked_app_shows_a_notice_again() {
+        let pool = db::open_in_memory().await;
+        let (_, _, _, profile) = crate::app_usage::tests::seeded(&pool).await; // firefox, steam:570, foot used
+        let blocked = crate::app_groups::blocked_group(&pool, profile).await.unwrap().unwrap();
+        crate::app_groups::set_membership(&pool, profile, &blocked, "desktop:firefox", &[], true).await.unwrap();
+        // with the mode off too: the parents put it there
+        assert!(request(&pool, profile, "desktop:firefox").await.unwrap());
+        assert!(!request(&pool, profile, "desktop:firefox").await.unwrap()); // already waiting
+        let pending = pending_all(&pool).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].2.app_id, "desktop:firefox");
+        // keep it blocked, then the child asks again
+        decide(&pool, profile, "desktop:firefox", false).await.unwrap();
+        assert!(pending_all(&pool).await.unwrap().is_empty());
+        assert!(request(&pool, profile, "desktop:firefox").await.unwrap());
+        // allowed: out of Blocked, and asking again changes nothing
+        decide(&pool, profile, "desktop:firefox", true).await.unwrap();
+        let groups = crate::app_groups::list_groups(&pool, profile).await.unwrap();
+        assert_ne!(crate::app_groups::group_of(&groups, "desktop:firefox", &[]), Some(blocked.as_str()));
+        assert!(!request(&pool, profile, "desktop:firefox").await.unwrap());
     }
 
     #[tokio::test]

@@ -20,7 +20,7 @@ The agent behaves the same whether it reports to a server on your own network or
 - `heartbeat` — per UID: seconds of active time since the last beat, an idle flag, the number of open sessions
 - `usage_sync` — per UID and date: total seconds used
 - `app_usage_sync` — per UID, date and app: the app's identifier, its menu name, icon name and menu categories, and total seconds; per app group: total seconds (off with `app_tracking = false`)
-- `app_request` — per UID: the identifier, name and icon of an app the child started for the first time (only with "Block new apps" on)
+- `app_request` — per UID: the identifier, name and icon of an app the child asks to be allowed, from the window (a new app, or one in **Blocked**); agents before 0.10.36 sent it on the first start of a new app
 
 That is all. App usage only names apps the child could start from the desktop menu (by their `.desktop` entry, Flatpak/Snap ID or Steam game ID) — never command lines, window titles, file names or URLs, which stay on the machine. No keystrokes, no screenshots, no file contents. Web page blocking runs entirely on the machine: the queries the local DNS proxy sees are never reported.
 
@@ -66,7 +66,7 @@ Time windows are entered in the installation's time zone (Settings → Timezone)
 
 A **parent pass** lifts the daily limit, the allowed hours, a parent's lock, app-group limits and new-app approval for a number of minutes, starting now. It counts down only while the computer is in use, so it waits while the computer is off, asleep or locked. A second pass adds to the running one, and nothing used during a pass counts against the day. Restricted sites and apps in **Blocked** stay blocked. Pressing **Lock** ends the pass.
 
-A child can **ask for more time**, on the computer or for one app group. The request appears on the dashboard and the profile page, where you add time (the same amount or another), give a pass, or say no. One request waits at a time. (The agent offers this over D-Bus, `RequestTime` and `Extra` on `org.screenguard.Agent1`; the child's window doesn't have the button yet.)
+A child can **ask for more time**, on the computer or for one app group, with **Ask for more time** in the window (15 to 60 minutes). The request appears on the dashboard and the profile page, where you add time (the same amount or another), give a pass, or say no. One request waits at a time, and the window shows it waiting, then your answer. It can't be sent while the computer is offline. (Over D-Bus: `RequestTime`, `RequestApp` and `Extra` on `org.screenguard.Agent1`.)
 
 All of this ends at midnight on the child's computer. Older agents unlock for a pass but keep app limits and new-app approval until updated; the profile page says which computers that is.
 
@@ -75,6 +75,8 @@ All of this ends at midnight on the child's computer. Older agents unlock for a 
 The tray icon is ScreenGuard's padlock: blue with a bar for the share of today's time left, amber at 15 minutes or less, red with the number of minutes in the last 9, red when locked, green on a day without a limit, grey when the agent can't be reached. Where the panel can show text (GNOME with AppIndicator, XFCE, Cinnamon, MATE) the countdown is next to it; the tooltip also lists app groups with a limit.
 
 **Show my time** in the tray's menu (or a click on the icon, on GNOME a double click) opens a small window: the day's time left and used, when the allowed window ends, and a card per app group or app. In its settings the child chooses what it shows (automatically the total and every group with a limit today, or picked by hand, apps too), whether the countdown is shown next to the icon, whether the window opens at login, and light or dark. These are the child's own settings (`~/.config/screenguard/tray.toml`); they change only what the child sees, never a limit.
+
+Apps closed today are listed in the window (**Apps closed today**): for a new app or one in Blocked the child can press **Ask to allow**, which puts it on your dashboard; for an app whose group is out of time, **Ask for time**. Nothing is sent when an app is only started and closed.
 
 A click on any card (or Tab and Enter) shows its last 7 days as bars: the day's time, a dashed line for the limit as it is set now (the agent doesn't keep past limits or extra time, so a bar above the line may just mean extra time that day), the week's total and daily average, and for a group its most used apps. The numbers come from the agent's own records on this computer; the server isn't asked. When the child also used another computer today, today's bar gets an asterisk and the window says that only this computer is counted. Back or Esc returns, and the window always opens on today.
 
@@ -101,7 +103,7 @@ When a group's time runs out the child gets warnings, then "*Dota 2 will close i
 
 ## Blocking new apps
 
-With **Block new apps** on, an app the child starts for the first time is closed and the server puts it into the **Blocked** group; the child sees "*Your parents were asked to allow …*". Apps started automatically at login are left alone. Apps already used when you switch it on stay as they are — if nothing has been used yet, every app would be blocked, so let a new profile run for a while first. New apps started while the computer is offline are reported when it reconnects.
+With **Block new apps** on, an app the child starts for the first time is closed, and the child is told it is new and can be asked for in the ScreenGuard window. Starting it by mistake sends nothing: only **Ask to allow** in the window puts it on your dashboard ("*Emma asks to use Steam*"), and the server then keeps it in the **Blocked** group until you decide. The same button asks about an app you put into Blocked yourself; Allow takes it out, Keep blocked leaves it there. Agents before 0.10.36 ask on the first start instead. Apps started automatically at login are left alone. Apps already used when you switch it on stay as they are — if nothing has been used yet, every app would be blocked, so let a new profile run for a while first. Asking needs the computer to be online; a request sent just before a dropped connection is sent again when it reconnects.
 
 System-wide installs already need an administrator password, so make sure a child's account is not an administrator: the profile page warns if it is (member of `wheel`/`sudo`, or a sudo rule) and shows how to fix it. What a child can still add without admin rights — Flatpak user installs, Steam games, downloaded programs — is caught at first start. A program started from a terminal counts as the terminal; put terminals in Blocked or a 0-minute group if that matters.
 

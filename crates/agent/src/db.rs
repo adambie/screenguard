@@ -144,6 +144,20 @@ impl Db {
                 local_uid INTEGER PRIMARY KEY,
                 date      TEXT NOT NULL,
                 request   TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS closed_apps (
+                local_uid  INTEGER NOT NULL,
+                date       TEXT NOT NULL,
+                app_id     TEXT NOT NULL,
+                name       TEXT NOT NULL,
+                icon       TEXT,
+                categories TEXT NOT NULL DEFAULT '',
+                reason     TEXT NOT NULL,
+                group_id   TEXT,
+                group_name TEXT,
+                closed_at  INTEGER NOT NULL,
+                asked_at   INTEGER,
+                PRIMARY KEY (local_uid, date, app_id)
             )",
         );
         // App categories (#27 Phase 2) — on DBs created before the column existed.
@@ -313,6 +327,7 @@ impl Db {
             "cached_pass",
             "pass_usage_log",
             "cached_time_request",
+            "closed_apps",
             "server_remaining",
             "active_sessions",
             "config_meta",
@@ -774,6 +789,71 @@ impl Db {
             )
             .optional()?;
         Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+}
+
+// ── closed_apps ───────────────────────────────────────────────────────────────
+
+/// An app closed today, kept so the child can ask the parents about it on
+/// purpose (from the window) instead of every start sending a request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosedAppRow {
+    pub app_id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub categories: Vec<String>,
+    /// `new`, `blocked` or `limit`.
+    pub reason: String,
+    pub group_id: Option<String>,
+    pub group_name: Option<String>,
+    pub closed_at: i64,
+    pub asked_at: Option<i64>,
+}
+
+impl Db {
+    /// Records a close; earlier days' rows go. A row keeps its `asked_at`.
+    pub fn note_closed_app(&self, uid: u32, date: &str, row: &ClosedAppRow) -> Result<()> {
+        self.conn.execute("DELETE FROM closed_apps WHERE date < ?1", params![date])?;
+        self.conn.execute(
+            "INSERT INTO closed_apps (local_uid, date, app_id, name, icon, categories, reason, group_id, group_name, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(local_uid, date, app_id) DO UPDATE SET name = excluded.name, icon = excluded.icon,
+               categories = excluded.categories, reason = excluded.reason, group_id = excluded.group_id,
+               group_name = excluded.group_name, closed_at = excluded.closed_at",
+            params![uid, date, row.app_id, row.name, row.icon, row.categories.join(";"), row.reason, row.group_id, row.group_name, row.closed_at],
+        )?;
+        Ok(())
+    }
+
+    /// Today's closed apps, the last closed first.
+    pub fn closed_apps(&self, uid: u32, date: &str) -> Result<Vec<ClosedAppRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, name, icon, categories, reason, group_id, group_name, closed_at, asked_at FROM closed_apps
+             WHERE local_uid = ?1 AND date = ?2 ORDER BY closed_at DESC, app_id",
+        )?;
+        let rows = stmt.query_map(params![uid, date], |r| {
+            let cats: String = r.get(3)?;
+            Ok(ClosedAppRow {
+                app_id: r.get(0)?,
+                name: r.get(1)?,
+                icon: r.get(2)?,
+                categories: cats.split(';').filter(|c| !c.is_empty()).map(str::to_string).collect(),
+                reason: r.get(4)?,
+                group_id: r.get(5)?,
+                group_name: r.get(6)?,
+                closed_at: r.get(7)?,
+                asked_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn set_app_asked(&self, uid: u32, date: &str, app_id: &str, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE closed_apps SET asked_at = ?4 WHERE local_uid = ?1 AND date = ?2 AND app_id = ?3",
+            params![uid, date, app_id, at],
+        )?;
+        Ok(())
     }
 }
 

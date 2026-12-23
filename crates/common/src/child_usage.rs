@@ -74,6 +74,62 @@ pub struct ChildExtra {
     /// Today's latest request and the parent's answer.
     #[serde(default)]
     pub request: Option<crate::models::TimeRequestState>,
+    /// The agent reaches the server, so a request can go out. Agents from
+    /// before this field are taken as online: the button then just tries.
+    #[serde(default = "yes")]
+    pub online: bool,
+    /// Apps closed today that still can't open, most recent first.
+    #[serde(default)]
+    pub closed_apps: Vec<ClosedApp>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// An app that was closed today and still may not open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedApp {
+    /// `common::apps::AppId` as a string, for `RequestApp`.
+    pub id: String,
+    pub name: String,
+    /// `new` (not allowed yet), `blocked` (the parents' Blocked group) or
+    /// `limit` (its group has no time left: ask for time instead).
+    pub reason: String,
+    /// The group whose time ran out (`limit`).
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub group_name: Option<String>,
+    /// Unix seconds of the last close.
+    pub closed_at: i64,
+    /// Unix seconds of the child's request, if one was sent today.
+    #[serde(default)]
+    pub asked_at: Option<i64>,
+    /// The parents have the request and haven't answered yet (only servers
+    /// with new-app approval on say so).
+    #[serde(default)]
+    pub waiting: bool,
+}
+
+/// Why the agent refused `RequestTime` or `RequestApp`: the D-Bus error's
+/// message, so the window can say it in the child's language.
+pub mod refusal {
+    /// No connection to the server.
+    pub const OFFLINE: &str = "offline";
+    /// A request for more time already waits for an answer.
+    pub const WAITING: &str = "waiting";
+    /// Asked a moment ago.
+    pub const TOO_SOON: &str = "too_soon";
+    /// This account has no limits.
+    pub const NOT_MANAGED: &str = "not_managed";
+    pub const BAD_MINUTES: &str = "bad_minutes";
+    pub const UNKNOWN_GROUP: &str = "unknown_group";
+    /// The app isn't closed today (anymore), or its group is only out of time.
+    pub const NOT_CLOSED: &str = "not_closed";
+    /// Already asked for this app today.
+    pub const ALREADY_ASKED: &str = "already_asked";
+    pub const SEND_FAILED: &str = "send_failed";
 }
 
 #[cfg(test)]
@@ -98,6 +154,12 @@ mod tests {
             "total":{"used_seconds":0,"limit_seconds":null,"remaining_seconds":0,"limited":false,"window_ends_at":null}}"#;
         let parsed: ChildUsage = serde_json::from_str(old).unwrap();
         assert!(parsed.groups.is_empty() && parsed.apps.is_empty());
+    }
+
+    #[test]
+    fn extra_from_an_older_agent_counts_as_online() {
+        let e: ChildExtra = serde_json::from_str(r#"{"pass_remaining_seconds":null}"#).unwrap();
+        assert!(e.online && e.closed_apps.is_empty());
     }
 
     #[test]
