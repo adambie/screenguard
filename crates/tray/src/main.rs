@@ -119,7 +119,7 @@ impl TrayState {
             return;
         }
         let lang = u.language.as_str();
-        for g in u.groups.iter().filter(|g| g.limit_seconds.is_some()) {
+        for g in u.groups.iter().filter(|g| g.limit_seconds.is_some() && !common::tray_settings::is_block_list(g)) {
             let left = g.remaining_seconds().unwrap_or(0);
             let text = if g.limit_seconds == Some(0) || left <= 0 {
                 i18n::group_none_left(lang).to_string()
@@ -729,7 +729,7 @@ mod tests {
         let u = ChildUsage {
             language: "en".into(),
             total: TotalUsage { limit_seconds: Some(4 * 3600), remaining_seconds: 3600, limited: true, ..Default::default() },
-            groups: vec![g("Games", Some(3600), 2700), g("School", None, 60), g("Chat", Some(0), 0)],
+            groups: vec![g("Games", Some(3600), 2700), g("School", None, 60), g("Chat", Some(0), 0), GroupUsageView { builtin: Some("blocked".into()), ..g("Blocked", Some(0), 0) }],
             ..Default::default()
         };
         let mut s = state(3600, "allow", Some(true));

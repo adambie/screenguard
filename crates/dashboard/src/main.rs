@@ -170,7 +170,30 @@ fn strings(w: &DashboardWindow, lang: &str, name: &str) {
     w.set_s_open_at_login(tr(lang, K::OpenAtLogin).into());
     w.set_s_theme(tr(lang, K::Theme).to_uppercase().into());
     let themes: Vec<SharedString> = [K::ThemeSystem, K::ThemeLight, K::ThemeDark].iter().map(|k| tr(lang, *k).into()).collect();
-    w.set_s_themes(ModelRc::new(VecModel::from(themes)));
+    if let Some(m) = update_list(w.get_s_themes(), themes) {
+        w.set_s_themes(m);
+    }
+}
+
+/// Updates a list in place, so rows keep their elements (and keyboard focus)
+/// across re-renders; returns a new model only the first time.
+fn update_list<T: Clone + PartialEq + 'static>(current: ModelRc<T>, new: Vec<T>) -> Option<ModelRc<T>> {
+    use slint::Model;
+    match current.as_any().downcast_ref::<VecModel<T>>() {
+        Some(m) if m.row_count() == new.len() => {
+            for (i, item) in new.into_iter().enumerate() {
+                if m.row_data(i).as_ref() != Some(&item) {
+                    m.set_row_data(i, item);
+                }
+            }
+            None
+        }
+        Some(m) => {
+            m.set_vec(new);
+            None
+        }
+        None => Some(ModelRc::new(VecModel::from(new))),
+    }
 }
 
 fn capitalize(s: &str) -> String {
@@ -212,13 +235,19 @@ fn render(w: &DashboardWindow, m: &Model, name: &str) {
             detail: r.detail.into(),
         })
         .collect();
-    w.set_rows(ModelRc::new(VecModel::from(rows)));
+    if let Some(m) = update_list(w.get_rows(), rows) {
+        w.set_rows(m);
+    }
 
     let s = view::settings_view(&m.usage, &m.settings);
     w.set_chosen_mode(s.chosen_mode);
     w.set_total_choice(choice(&s.total));
-    w.set_group_choices(ModelRc::new(VecModel::from(s.groups.iter().map(choice).collect::<Vec<_>>())));
-    w.set_app_choices(ModelRc::new(VecModel::from(s.apps.iter().map(choice).collect::<Vec<_>>())));
+    if let Some(m) = update_list(w.get_group_choices(), s.groups.iter().map(choice).collect()) {
+        w.set_group_choices(m);
+    }
+    if let Some(m) = update_list(w.get_app_choices(), s.apps.iter().map(choice).collect()) {
+        w.set_app_choices(m);
+    }
     w.set_show_label(s.show_label);
     w.set_open_at_login(s.open_at_login);
     w.set_theme_index(s.theme);

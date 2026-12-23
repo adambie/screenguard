@@ -95,6 +95,12 @@ impl TraySettings {
     }
 }
 
+/// The predefined `blocked` group is a block list (0 minutes every day), not a
+/// daily limit: Automatic leaves it out, the child can still choose it.
+pub fn is_block_list(g: &GroupUsageView) -> bool {
+    g.builtin.as_deref() == Some("blocked")
+}
+
 /// One counter on the dashboard.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Counter {
@@ -112,7 +118,7 @@ pub fn visible_counters(settings: &TraySettings, usage: &ChildUsage) -> Vec<Coun
     match settings.counters {
         CounterMode::Automatic => {
             out.push(Counter::Total);
-            out.extend(usage.groups.iter().filter(|g| g.limit_seconds.is_some()).cloned().map(Counter::Group));
+            out.extend(usage.groups.iter().filter(|g| g.limit_seconds.is_some() && !is_block_list(g)).cloned().map(Counter::Group));
         }
         CounterMode::Chosen => {
             if settings.show_total {
@@ -142,15 +148,17 @@ mod tests {
     }
 
     fn usage() -> ChildUsage {
+        let mut blocked = group("blocked", Some(0));
+        blocked.builtin = Some("blocked".into());
         ChildUsage {
-            groups: vec![group("games", Some(3600)), group("school", None), group("social", Some(0))],
+            groups: vec![group("games", Some(3600)), group("school", None), group("social", Some(0)), blocked],
             apps: vec![AppUsageView { id: "desktop:mc".into(), name: "Minecraft".into(), used_seconds: 60, group_id: Some("games".into()) }],
             ..Default::default()
         }
     }
 
     #[test]
-    fn automatic_shows_total_and_limited_groups() {
+    fn automatic_shows_total_and_limited_groups_but_not_the_block_list() {
         let c = visible_counters(&TraySettings::default(), &usage());
         assert_eq!(c.len(), 3);
         assert_eq!(c[0], Counter::Total);

@@ -2,7 +2,7 @@
 //! settings. Plain Rust, no UI types, so it's unit tested.
 
 use common::child_usage::{ChildUsage, GroupUsageView};
-use common::tray_settings::{visible_counters, Counter, CounterMode, Theme, TraySettings};
+use common::tray_settings::{is_block_list, visible_counters, Counter, CounterMode, Theme, TraySettings};
 
 use crate::i18n::{fill, tr, K};
 
@@ -130,6 +130,8 @@ fn hero(u: &ChildUsage) -> Hero {
         headline: if left == 0 { tr(lang, K::TimesUp).into() } else { fill(lang, K::Left, &[("t", &fmt_dur(left))]) },
         used: match t.limit_seconds {
             Some(l) => fill(lang, K::UsedOf, &[("u", &used), ("l", &fmt_dur(l as i64))]),
+            // agents before #48 report neither limit nor used time: say nothing
+            None if t.used_seconds == 0 => String::new(),
             None => fill(lang, K::UsedToday, &[("u", &used)]),
         },
         window,
@@ -247,7 +249,7 @@ pub fn settings_view(u: &ChildUsage, s: &TraySettings) -> SettingsView {
                     Some(l) => fill(lang, K::PerDay, &[("l", &fmt_dur(l as i64))]),
                     None => tr(lang, K::NoLimit).into(),
                 },
-                checked: if auto { g.limit_seconds.is_some() } else { s.groups.contains(&g.id) },
+                checked: if auto { g.limit_seconds.is_some() && !is_block_list(g) } else { s.groups.contains(&g.id) },
             })
             .collect(),
         apps: u
@@ -277,7 +279,7 @@ pub fn toggle(s: &mut TraySettings, u: &ChildUsage, key: &str, on: bool) {
     if s.counters == CounterMode::Automatic {
         s.counters = CounterMode::Chosen;
         s.show_total = true;
-        s.groups = u.groups.iter().filter(|g| g.limit_seconds.is_some()).map(|g| g.id.clone()).collect();
+        s.groups = automatic_groups(u);
     }
     let set = |list: &mut Vec<String>, id: &str| {
         list.retain(|x| x != id);
@@ -294,13 +296,18 @@ pub fn toggle(s: &mut TraySettings, u: &ChildUsage, key: &str, on: bool) {
     }
 }
 
+/// The groups Automatic shows.
+fn automatic_groups(u: &ChildUsage) -> Vec<String> {
+    u.groups.iter().filter(|g| g.limit_seconds.is_some() && !is_block_list(g)).map(|g| g.id.clone()).collect()
+}
+
 /// Switching to Chosen starts from what Automatic showed.
 pub fn set_mode(s: &mut TraySettings, u: &ChildUsage, chosen: bool) {
     if chosen && s.counters == CounterMode::Automatic {
         s.counters = CounterMode::Chosen;
         if s.groups.is_empty() && s.apps.is_empty() {
             s.show_total = true;
-            s.groups = u.groups.iter().filter(|g| g.limit_seconds.is_some()).map(|g| g.id.clone()).collect();
+            s.groups = automatic_groups(u);
         }
     } else if !chosen {
         s.counters = CounterMode::Automatic;
@@ -379,6 +386,12 @@ mod tests {
         u.total.limit_seconds = None;
         let h = hero(&u);
         assert_eq!((h.headline.as_str(), h.ring_sub.as_str(), h.tone), ("No time limit today", "used", Tone::Ok));
+
+        // an old agent's fallback: remaining only
+        let mut u = usage();
+        u.total = TotalUsage { remaining_seconds: 3840, limited: true, ..Default::default() };
+        let h = hero(&u);
+        assert_eq!((h.headline.as_str(), h.used.as_str(), h.fraction), ("1h 04m left", "", 1.0));
 
         let mut u = usage();
         u.total.remaining_seconds = 4 * 60;
