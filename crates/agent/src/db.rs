@@ -120,6 +120,8 @@ impl Db {
         );
         // New-app approval lists (#27 2E), next to the cached groups.
         let _ = self.conn.execute_batch("ALTER TABLE cached_app_groups ADD COLUMN approval TEXT");
+        // The day `adjustment_today` in the cached groups belongs to.
+        let _ = self.conn.execute_batch("ALTER TABLE cached_app_groups ADD COLUMN date TEXT");
         // App categories (#27 Phase 2) — on DBs created before the column existed.
         let _ = self.conn.execute_batch(
             "ALTER TABLE app_usage_log ADD COLUMN categories TEXT NOT NULL DEFAULT ''",
@@ -421,6 +423,8 @@ impl Db {
 
         tx.execute("DELETE FROM managed_users", [])?;
         tx.execute("DELETE FROM cached_app_groups", [])?;
+        // Extra time in the push ("adjustments today") is for this day only.
+        let today = chrono::Local::now().date_naive().to_string();
 
         for u in users {
             let status = match u.status {
@@ -454,7 +458,6 @@ impl Db {
                 )?;
             }
 
-            let today = chrono::Local::now().date_naive().to_string();
             if u.adjustments_today != 0 {
                 tx.execute(
                     "INSERT OR REPLACE INTO cached_adjustments (local_uid, target_date, adjustment_minutes)
@@ -484,11 +487,12 @@ impl Db {
             )?;
 
             tx.execute(
-                "INSERT OR REPLACE INTO cached_app_groups (local_uid, groups, approval) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO cached_app_groups (local_uid, groups, approval, date) VALUES (?1, ?2, ?3, ?4)",
                 params![
                     u.local_uid,
                     serde_json::to_string(&u.app_groups)?,
                     u.app_approval.as_ref().map(serde_json::to_string).transpose()?,
+                    today,
                 ],
             )?;
 
@@ -509,12 +513,19 @@ impl Db {
     }
 
     /// App groups of a managed user from the last config push (empty if none).
-    pub fn get_cached_app_groups(&self, uid: u32) -> Result<Vec<common::models::AppGroupConfig>> {
-        let json: Option<String> = self
+    /// Extra time from a push received on a day other than `today` has expired:
+    /// the server sends nothing at midnight.
+    pub fn get_cached_app_groups(&self, uid: u32, today: &str) -> Result<Vec<common::models::AppGroupConfig>> {
+        let row: Option<(String, Option<String>)> = self
             .conn
-            .query_row("SELECT groups FROM cached_app_groups WHERE local_uid = ?1", params![uid], |r| r.get(0))
+            .query_row("SELECT groups, date FROM cached_app_groups WHERE local_uid = ?1", params![uid], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?.unwrap_or_default())
+        let Some((json, date)) = row else { return Ok(Vec::new()) };
+        let mut groups: Vec<common::models::AppGroupConfig> = serde_json::from_str(&json)?;
+        if date.as_deref() != Some(today) {
+            groups.iter_mut().for_each(|g| g.adjustment_today = 0);
+        }
+        Ok(groups)
     }
 
     /// New-app approval lists of a managed user; `None` when the mode is off.
@@ -1290,9 +1301,9 @@ mod tests {
             no_approval: false,
         }];
         db.apply_config_push(&[cfg]).unwrap();
-        let g = db.get_cached_app_groups(1000).unwrap();
+        let g = db.get_cached_app_groups(1000, "2026-11-02").unwrap();
         assert_eq!((g.len(), g[0].id.as_str(), g[0].daily_limits[0].allowed_minutes), (1, "g1", 60));
-        assert!(db.get_cached_app_groups(1001).unwrap().is_empty());
+        assert!(db.get_cached_app_groups(1001, "2026-11-02").unwrap().is_empty());
         assert!(db.get_cached_app_approval(1000).unwrap().is_none()); // mode off
         let mut cfg = user_config(1000, false);
         cfg.app_approval = Some(common::models::AppApprovalConfig { approved: vec!["desktop:firefox".into()], ..Default::default() });
@@ -1300,7 +1311,31 @@ mod tests {
         assert_eq!(db.get_cached_app_approval(1000).unwrap().unwrap().approved, vec!["desktop:firefox"]);
         // a later push without the user drops its groups
         db.apply_config_push(&[]).unwrap();
-        assert!(db.get_cached_app_groups(1000).unwrap().is_empty());
+        assert!(db.get_cached_app_groups(1000, "2026-11-02").unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_extra_time_expires_with_the_day_it_was_received() {
+        use common::models::AppGroupConfig;
+        let db = Db::open(Some(":memory:")).unwrap();
+        let mut cfg = user_config(1000, false);
+        cfg.app_groups = vec![AppGroupConfig {
+            id: "games".into(),
+            name: "Games".into(),
+            builtin: Some("games".into()),
+            rules: vec![],
+            daily_limits: vec![],
+            adjustment_today: 15,
+            no_approval: false,
+        }];
+        db.apply_config_push(&[cfg]).unwrap();
+        let day = chrono::Local::now().date_naive();
+        let extra = |d: chrono::NaiveDate| db.get_cached_app_groups(1000, &d.to_string()).unwrap()[0].adjustment_today;
+        assert_eq!(extra(day), 15);
+        assert_eq!(extra(day.succ_opt().unwrap()), 0);
+        // a cache written by an older agent has no date: it may be days old
+        db.conn.execute("UPDATE cached_app_groups SET date = NULL", []).unwrap();
+        assert_eq!(extra(day), 0);
     }
 
     #[test]

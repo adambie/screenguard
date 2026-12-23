@@ -131,6 +131,8 @@ pub struct HeartbeatLoop {
     cache_ttl_hours: u64,
     notified_thresholds: HashMap<u32, HashSet<i32>>,
     locked_uids: Arc<tokio::sync::Mutex<HashSet<u32>>>,
+    /// Users whose lock flow must start over if they are still to be locked.
+    restart_lock: std::sync::Mutex<HashSet<u32>>,
     status_handle: Option<Arc<crate::status_dbus::Handle>>,
     web_filter: WebFilter,
     /// Experimental cloud mode: present ⇒ sent on every `agent_hello` so the
@@ -196,6 +198,7 @@ impl HeartbeatLoop {
             cache_ttl_hours,
             notified_thresholds: HashMap::new(),
             locked_uids: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+            restart_lock: Default::default(),
             status_handle,
             web_filter: WebFilter::new(web_filter_available),
             cloud_account,
@@ -348,6 +351,7 @@ impl HeartbeatLoop {
     async fn tracked_users(&self, session_states: &SessionStates) -> Vec<TrackedUser> {
         // Users this agent has locked (time is up) never count — see `send_heartbeat` (#30).
         let locked = self.locked_uids.lock().await.clone();
+        let today = Local::now().date_naive().to_string();
         let users: Vec<TrackedUser> = {
             let db = self.db.lock().await;
             let homes = home_dirs();
@@ -360,7 +364,7 @@ impl HeartbeatLoop {
                         home: homes.get(&uid)?.clone(),
                         language: db.get_cached_enforcement(uid).map(|e| e.language).unwrap_or_else(|_| "en".into()),
                         counting: uid_is_counting(session_states, uid) && !locked.contains(&uid),
-                        groups: db.get_cached_app_groups(uid).unwrap_or_default(),
+                        groups: db.get_cached_app_groups(uid, &today).unwrap_or_default(),
                         approval: db.get_cached_app_approval(uid).unwrap_or_default(),
                     })
                 })
@@ -723,7 +727,19 @@ impl HeartbeatLoop {
 
                 let old_groups: HashMap<u32, Vec<common::models::AppGroupConfig>> = {
                     let db = self.db.lock().await;
-                    push.users.iter().map(|u| (u.local_uid, db.get_cached_app_groups(u.local_uid).unwrap_or_default())).collect()
+                    push.users.iter().map(|u| (u.local_uid, db.get_cached_app_groups(u.local_uid, &today).unwrap_or_default())).collect()
+                };
+
+                // Users whose session a lock may not end ("keep apps running", or a
+                // parent's lock) and for whom this push takes that away.
+                let released: Vec<u32> = {
+                    let db = self.db.lock().await;
+                    push.users.iter()
+                        .filter(|u| !u.preserve_tasks_on_lock && u.parent_lock.is_none())
+                        .filter(|u| db.get_cached_enforcement(u.local_uid)
+                            .is_ok_and(|e| e.preserve_tasks_on_lock || e.parent_lock.is_some()))
+                        .map(|u| u.local_uid)
+                        .collect()
                 };
 
                 {
@@ -765,25 +781,10 @@ impl HeartbeatLoop {
                     }
                 }
 
-                // If preserve_tasks_on_lock is off for a uid currently armed in the re-lock
-                // loop, evict it so the next RemainingUpdate spawns a fresh execute_lock that
-                // reads the current setting and runs the terminate path. A spurious evict+rearm
-                // here (e.g. this push didn't actually change preserve) is harmless: execute_lock
-                // re-checks locked_uids membership before terminating, so at worst this restarts
-                // the grace-period notification/lock/sleep cycle for a uid that was going to be
-                // terminated anyway.
-                {
-                    let mut locked = self.locked_uids.lock().await;
-                    for u in &push.users {
-                        if !u.preserve_tasks_on_lock && locked.remove(&u.local_uid) {
-                            tracing::info!(
-                                "uid={}: preserve disabled via config_push while armed — \
-                                 evicting so next RemainingUpdate triggers terminate path",
-                                u.local_uid
-                            );
-                        }
-                    }
-                }
+                // A lock already armed for them has to end the session after all, if they
+                // are still locked at the next update. The lock is not forgotten here:
+                // if they are allowed again (extra time, unlock), the screen has to open.
+                self.restart_lock.get_mut().expect("not poisoned").extend(released);
 
                 // Refresh web filter rules with the new blocklists.
                 {
@@ -906,7 +907,7 @@ impl HeartbeatLoop {
 
                 for entry in &update.users {
                     if entry.enforce == EnforceAction::Lock {
-                        let is_new = self.locked_uids.lock().await.insert(entry.local_uid);
+                        let is_new = self.arm_lock(entry.local_uid).await;
                         if is_new {
                             // Log the reason so it shows up in journalctl.
                             let uid = entry.local_uid;
@@ -971,6 +972,7 @@ impl HeartbeatLoop {
                         }
                     } else {
                         // Warn or Allow: if we locked this uid earlier, unlock the screen now.
+                        self.restart_lock.get_mut().expect("not poisoned").remove(&entry.local_uid);
                         if self.locked_uids.lock().await.remove(&entry.local_uid) {
                             let uid = entry.local_uid;
                             let db = self.db.clone();
@@ -1001,7 +1003,7 @@ impl HeartbeatLoop {
             }
             ServerMessage::LockNow(lock) => {
                 let uid = lock.local_uid;
-                let is_new = self.locked_uids.lock().await.insert(uid);
+                let is_new = self.arm_lock(uid).await;
                 if is_new {
                     tracing::info!("Locking uid={uid}: manual lock requested by administrator");
                     let db = self.db.clone();
@@ -1086,6 +1088,13 @@ impl HeartbeatLoop {
             }
         }
         Ok(())
+    }
+
+    /// Marks `uid` as locked by the agent. True if the lock flow has to be started:
+    /// it isn't armed yet, or it must start over (see `restart_lock`).
+    async fn arm_lock(&self, uid: u32) -> bool {
+        let restart = self.restart_lock.lock().expect("not poisoned").remove(&uid);
+        self.locked_uids.lock().await.insert(uid) || restart
     }
 
     async fn fire_threshold_notifications(&mut self, uid: u32, remaining: i32) {
@@ -1196,7 +1205,7 @@ impl HeartbeatLoop {
                 let action = evaluate_enforcement(uid, &self.db, false).await?;
                 match action {
                     EnforceAction::Lock => {
-                        let is_new = self.locked_uids.lock().await.insert(uid);
+                        let is_new = self.arm_lock(uid).await;
                         if is_new {
                             tracing::info!("Locking uid={uid}: offline enforcement triggered (server unreachable)");
                             let db = self.db.clone();
@@ -1231,6 +1240,7 @@ impl HeartbeatLoop {
                         tracing::warn!("uid={uid} is approaching their limit (offline mode)");
                     }
                     EnforceAction::Allow => {
+                        self.restart_lock.lock().expect("not poisoned").remove(&uid);
                         if self.locked_uids.lock().await.remove(&uid) {
                             let db = self.db.clone();
                             tokio::spawn(async move {
@@ -1689,6 +1699,65 @@ mod tests {
         let payload: Heartbeat = serde_json::from_value(msg.payload).unwrap();
         assert_eq!(payload.users.len(), 1);
         assert_eq!(payload.users[0].local_uid, 1000);
+    }
+
+    fn push(cfg: UserConfig) -> ServerMessage {
+        ServerMessage::ConfigPush(common::messages::ConfigPush { config_version: 2, users: vec![cfg] })
+    }
+
+    fn update(enforce: EnforceAction) -> ServerMessage {
+        ServerMessage::RemainingUpdate(common::messages::RemainingUpdate {
+            users: vec![common::models::RemainingEntry {
+                local_uid: 1000,
+                remaining_minutes: 30,
+                limit_today_minutes: Some(60),
+                used_today_minutes: 30,
+                adjustments_today_minutes: 0,
+                current_window_ends_at: None,
+                next_window_starts_at: None,
+                enforce,
+                group_usage_elsewhere: Vec::new(),
+            }],
+        })
+    }
+
+    // Extra time and Unlock both arrive as a config push followed by "allow". The
+    // push must not forget the lock, or the screen is never unlocked.
+    #[tokio::test]
+    async fn config_push_keeps_the_lock_so_allow_can_unlock() {
+        let parent_locked = UserConfig { parent_lock: Some(common::models::ParentLock { until: None }), ..user_config(1000) };
+        for before in [user_config(1000), parent_locked] {
+            let (mut hb, _rx) = test_loop();
+            hb.db.lock().await.apply_config_push(&[before]).unwrap();
+            hb.locked_uids.lock().await.insert(1000);
+            hb.handle_server_message(push(user_config(1000))).await.unwrap();
+            assert!(hb.locked_uids.lock().await.contains(&1000));
+            hb.handle_server_message(update(EnforceAction::Allow)).await.unwrap();
+            assert!(!hb.locked_uids.lock().await.contains(&1000));
+            assert!(hb.restart_lock.lock().unwrap().is_empty());
+        }
+    }
+
+    // When the push is what lets a lock end the session ("keep apps running"
+    // switched off, or a parent lock lifted), the lock flow starts over.
+    #[tokio::test]
+    async fn lock_restarts_only_when_the_session_is_no_longer_held() {
+        let keep = UserConfig { preserve_tasks_on_lock: true, ..user_config(1000) };
+        let parent = UserConfig { parent_lock: Some(common::models::ParentLock { until: None }), ..user_config(1000) };
+        for (before, after, restarts) in [
+            (keep.clone(), user_config(1000), true),
+            (parent.clone(), user_config(1000), true),
+            (user_config(1000), user_config(1000), false),
+            (keep.clone(), keep, false),
+            (parent.clone(), parent, false),
+        ] {
+            let (mut hb, _rx) = test_loop();
+            hb.db.lock().await.apply_config_push(&[before]).unwrap();
+            hb.locked_uids.lock().await.insert(1000);
+            hb.handle_server_message(push(after)).await.unwrap();
+            assert_eq!(hb.arm_lock(1000).await, restarts);
+            assert!(!hb.arm_lock(1000).await, "only once");
+        }
     }
 }
 
