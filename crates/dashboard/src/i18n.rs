@@ -45,6 +45,18 @@ pub enum K {
     ThemeLight,
     ThemeDark,
     Nothing,
+    WeekScreenTime,
+    Last7Days,
+    WeekTotal,
+    DailyAverage,
+    TodayShort,
+    DailyLimitLine,
+    GroupLimitLine,
+    MostUsed,
+    InGroup,
+    OnlyHere,
+    AllToday,
+    ShowWeek,
 }
 
 const LANGS: [&str; 7] = ["en", "pl", "hu", "de", "es", "fr", "pt"];
@@ -93,6 +105,18 @@ fn row(k: K) -> [&'static str; 7] {
         ThemeLight => ["Light", "Jasny", "Világos", "Hell", "Claro", "Clair", "Claro"],
         ThemeDark => ["Dark", "Ciemny", "Sötét", "Dunkel", "Oscuro", "Sombre", "Escuro"],
         Nothing => ["Nothing chosen to show. Pick counters in Settings.", "Nic nie wybrano. Wybierz liczniki w ustawieniach.", "Nincs kiválasztva semmi. Válassz számlálókat a beállításokban.", "Nichts ausgewählt. Wähle Zähler in den Einstellungen.", "Nada elegido. Elige contadores en Ajustes.", "Rien de choisi. Choisis des compteurs dans Réglages.", "Nada escolhido. Escolhe contadores nas Definições."],
+        WeekScreenTime => ["Screen time", "Czas przed ekranem", "Képernyőidő", "Bildschirmzeit", "Tiempo de pantalla", "Temps d'écran", "Tempo de ecrã"],
+        Last7Days => ["Last 7 days", "Ostatnie 7 dni", "Az elmúlt 7 nap", "Letzte 7 Tage", "Últimos 7 días", "7 derniers jours", "Últimos 7 dias"],
+        WeekTotal => ["Total", "Razem", "Összesen", "Gesamt", "Total", "Total", "Total"],
+        DailyAverage => ["Daily average", "Średnio dziennie", "Napi átlag", "Tagesdurchschnitt", "Media diaria", "Moyenne par jour", "Média diária"],
+        TodayShort => ["Today", "Dziś", "Ma", "Heute", "Hoy", "Auj.", "Hoje"],
+        DailyLimitLine => ["Daily limit (as set now)", "Limit dzienny (obecne ustawienie)", "Napi korlát (jelenlegi beállítás)", "Tageslimit (aktuelle Einstellung)", "Límite diario (configuración actual)", "Limite quotidienne (réglage actuel)", "Limite diário (definição atual)"],
+        GroupLimitLine => ["Group limit (as set now)", "Limit grupy (obecne ustawienie)", "Csoportkorlát (jelenlegi beállítás)", "Gruppenlimit (aktuelle Einstellung)", "Límite del grupo (configuración actual)", "Limite du groupe (réglage actuel)", "Limite do grupo (definição atual)"],
+        MostUsed => ["Most used in this group", "Najczęściej używane w tej grupie", "Leggyakrabban használt ebben a csoportban", "Am meisten genutzt in dieser Gruppe", "Lo más usado en este grupo", "Les plus utilisées dans ce groupe", "Mais usadas neste grupo"],
+        InGroup => ["In group: {g}", "W grupie: {g}", "Csoport: {g}", "In Gruppe: {g}", "En el grupo: {g}", "Dans le groupe : {g}", "No grupo: {g}"],
+        OnlyHere => ["* Only time on this computer is counted.", "* Liczony jest tylko czas na tym komputerze.", "* Csak az ezen a gépen töltött idő számít.", "* Gezählt wird nur die Zeit auf diesem Computer.", "* Solo se cuenta el tiempo en este ordenador.", "* Seul le temps passé sur cet ordinateur est compté.", "* Só é contado o tempo neste computador."],
+        AllToday => ["Today on all computers: {t}", "Dziś na wszystkich komputerach: {t}", "Ma az összes gépen: {t}", "Heute auf allen Computern: {t}", "Hoy en todos los ordenadores: {t}", "Aujourd'hui sur tous les ordinateurs : {t}", "Hoje em todos os computadores: {t}"],
+        ShowWeek => ["Show the last 7 days", "Pokaż ostatnie 7 dni", "Az elmúlt 7 nap megjelenítése", "Letzte 7 Tage anzeigen", "Ver los últimos 7 días", "Voir les 7 derniers jours", "Ver os últimos 7 dias"],
     }
 }
 
@@ -138,7 +162,7 @@ mod tests {
     #[test]
     fn translations_keep_the_english_placeholders() {
         use K::*;
-        let keys = [Hello, Left, UsedOf, UsedToday, AllowedUntil, GroupUsedOf, AppToday, CountsTowards, UpdatedMin, PerDay];
+        let keys = [Hello, Left, UsedOf, UsedToday, AllowedUntil, GroupUsedOf, AppToday, CountsTowards, UpdatedMin, PerDay, InGroup, AllToday];
         for k in keys {
             let en = row(k)[0];
             let wanted: Vec<&str> = ["{t}", "{u}", "{l}", "{g}", "{n}"].into_iter().filter(|p| en.contains(p)).collect();

@@ -18,6 +18,7 @@ mod pairing;
 mod session_kill;
 mod status_dbus;
 mod tray_start;
+mod usage_history;
 mod users;
 mod web_filter;
 mod ws_client;
@@ -378,7 +379,7 @@ async fn main() -> Result<()> {
         let http_url = stored_webui
             .or_else(|| cfg.webui_url.clone())
             .unwrap_or_else(|| wss_to_http(&server_url));
-        match status_dbus::start(http_url).await {
+        match status_dbus::start(http_url, db.clone()).await {
             Ok(h) => {
                 tracing::info!("Tray D-Bus interface registered");
                 Some(Arc::new(h))

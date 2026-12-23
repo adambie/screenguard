@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::child_usage::{ChildUsage, TotalUsage};
+use common::usage_history::UsageHistory;
 use common::tray_settings::{Theme as ThemeSetting, TraySettings};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use zbus::{interface, proxy, Connection};
@@ -30,6 +31,7 @@ const BUS_PATH: &str = "/org/screenguard/Dashboard";
 trait Agent {
     async fn status2(&self, uid: u32) -> zbus::Result<(i64, String, u64, String, String, bool)>;
     async fn usage(&self) -> zbus::Result<String>;
+    async fn history(&self) -> zbus::Result<String>;
 }
 
 #[proxy(interface = "org.screenguard.Dashboard1", default_service = "org.screenguard.Dashboard", default_path = "/org/screenguard/Dashboard")]
@@ -63,6 +65,12 @@ struct Model {
     usage: ChildUsage,
     settings: TraySettings,
     system_dark: bool,
+    /// The agent answers `History` (agents before the week graph don't): cards open.
+    history_ok: bool,
+    history: Option<UsageHistory>,
+    /// The counter whose last 7 days are shown; never saved, so the window
+    /// always opens on today.
+    week_key: Option<String>,
 }
 
 fn uid() -> u32 {
@@ -171,6 +179,11 @@ fn strings(w: &DashboardWindow, lang: &str, name: &str) {
     w.set_s_show_label(tr(lang, K::ShowLabel).into());
     w.set_s_open_at_login(tr(lang, K::OpenAtLogin).into());
     w.set_s_theme(tr(lang, K::Theme).to_uppercase().into());
+    w.set_s_show_week(tr(lang, K::ShowWeek).into());
+    w.set_s_last_7_days(tr(lang, K::Last7Days).into());
+    w.set_s_week_total(tr(lang, K::WeekTotal).to_uppercase().into());
+    w.set_s_daily_average(tr(lang, K::DailyAverage).to_uppercase().into());
+    w.set_s_most_used(tr(lang, K::MostUsed).to_uppercase().into());
     let themes: Vec<SharedString> = [K::ThemeSystem, K::ThemeLight, K::ThemeDark].iter().map(|k| tr(lang, *k).into()).collect();
     if let Some(m) = update_list(w.get_s_themes(), themes) {
         w.set_s_themes(m);
@@ -228,6 +241,7 @@ fn render(w: &DashboardWindow, m: &Model, name: &str) {
         .rows
         .into_iter()
         .map(|r| RowData {
+            key: r.key.into(),
             glyph: r.glyph as i32,
             title: r.title.into(),
             value: r.value.into(),
@@ -240,6 +254,9 @@ fn render(w: &DashboardWindow, m: &Model, name: &str) {
     if let Some(m) = update_list(w.get_rows(), rows) {
         w.set_rows(m);
     }
+
+    w.set_can_open(m.history_ok);
+    render_week(w, m);
 
     let s = view::settings_view(&m.usage, &m.settings);
     w.set_chosen_mode(s.chosen_mode);
@@ -261,20 +278,68 @@ fn render(w: &DashboardWindow, m: &Model, name: &str) {
     w.global::<Theme>().set_dark(dark);
 }
 
+/// The week view, when one is open and its history has arrived.
+fn render_week(w: &DashboardWindow, m: &Model) {
+    let (Some(key), Some(h)) = (&m.week_key, &m.history) else { return };
+    let Some(wk) = view::week(h, &m.usage, &m.settings, key) else { return };
+    w.set_week(WeekData {
+        glyph: wk.glyph as i32,
+        title: wk.title.into(),
+        total: wk.total.into(),
+        average: wk.average.into(),
+        limit_legend: wk.limit_legend.into(),
+        group_line: wk.group_line.into(),
+        footnote: wk.footnote.into(),
+    });
+    let bars = wk
+        .bars
+        .into_iter()
+        .map(|b| BarData {
+            label: b.label.into(),
+            value: b.value.into(),
+            height: b.height,
+            has_limit: b.limit.is_some(),
+            limit: b.limit.unwrap_or(0.0),
+            today: b.today,
+        })
+        .collect();
+    if let Some(m) = update_list(w.get_week_bars(), bars) {
+        w.set_week_bars(m);
+    }
+    let top = wk.top.into_iter().map(|a| TopAppData { name: a.name.into(), value: a.value.into(), share: a.share }).collect();
+    if let Some(m) = update_list(w.get_week_top(), top) {
+        w.set_week_top(m);
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
 
-    // `--demo <file.json> [--settings]`: show a saved `ChildUsage` without the
-    // agent, for screenshots and design work.
+    // `--demo <file.json> [--settings] [--history <file.json> --week <key>]`:
+    // show a saved `ChildUsage` (and `UsageHistory`) without the agent, for
+    // screenshots and design work.
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--demo") {
         let json = std::fs::read_to_string(args.get(i + 1).ok_or("--demo needs a file")?)?;
         let mut usage: ChildUsage = serde_json::from_str(&json)?;
         usage.updated_at = now();
-        let m = Model { usage, settings: TraySettings::load(), system_dark: false };
+        let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+        let history: Option<UsageHistory> = match arg("--history") {
+            Some(f) => Some(serde_json::from_str(&std::fs::read_to_string(f)?)?),
+            None => None,
+        };
+        let m = Model {
+            usage,
+            settings: TraySettings::load(),
+            history_ok: history.is_some(),
+            history,
+            week_key: arg("--week"),
+            ..Default::default()
+        };
         let w = DashboardWindow::new()?;
         w.set_version(env!("SCREENGUARD_VERSION").into());
         w.set_show_settings(args.iter().any(|a| a == "--settings"));
+        w.set_show_week(m.week_key.is_some());
         render(&w, &m, "Ola");
         w.run()?;
         return Ok(());
@@ -351,6 +416,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
 
+    // week view: open on a card's click, fetch its history right away
+    let wake = Arc::new(tokio::sync::Notify::new());
+    {
+        let (model, weak, name, wake) = (model.clone(), w.as_weak(), name.clone(), wake.clone());
+        w.on_open_week(move |key| {
+            let mut m = model.lock().unwrap();
+            m.week_key = Some(key.to_string());
+            if let Some(w) = weak.upgrade() {
+                w.set_show_week(true);
+                render(&w, &m, &name);
+            }
+            wake.notify_one();
+        });
+    }
+    {
+        let model = model.clone();
+        w.on_close_week(move || model.lock().unwrap().week_key = None);
+    }
+
     // agent polling: every 3 s while the window is open
     {
         let (model, weak, name) = (model.clone(), w.as_weak(), (*name).clone());
@@ -361,18 +445,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             let mut tick = tokio::time::interval(Duration::from_secs(3));
+            let mut probed = false;
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = wake.notified() => {}
+                }
                 let usage = match &agent {
                     Some(a) => fetch(a, uid).await,
                     None => None,
                 };
+                // the history only while a week is shown, plus once to learn the agent has it
+                let want = !probed || model.lock().unwrap().week_key.is_some();
+                let history = match (&agent, want) {
+                    (Some(a), true) => Some(a.history().await.ok().and_then(|j| serde_json::from_str::<UsageHistory>(&j).ok())),
+                    _ => None,
+                };
+                probed = probed || agent.is_some();
                 let dark = system_prefers_dark(&session).await;
                 {
                     let mut m = model.lock().unwrap();
                     // no answer = agent gone: keep the last data, it turns "offline" once stale
                     if let Some(u) = usage {
                         m.usage = u;
+                    }
+                    if let Some(h) = history {
+                        m.history_ok = h.is_some();
+                        if h.is_some() {
+                            m.history = h;
+                        }
                     }
                     m.system_dark = dark;
                 }

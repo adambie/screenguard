@@ -66,6 +66,8 @@ The tray icon is ScreenGuard's padlock: blue with a bar for the share of today's
 
 **Show my time** in the tray's menu (or a click on the icon, on GNOME a double click) opens a small window: the day's time left and used, when the allowed window ends, and a card per app group or app. In its settings the child chooses what it shows (automatically the total and every group with a limit today, or picked by hand, apps too), whether the countdown is shown next to the icon, whether the window opens at login, and light or dark. These are the child's own settings (`~/.config/screenguard/tray.toml`); they change only what the child sees, never a limit.
 
+A click on any card (or Tab and Enter) shows its last 7 days as bars: the day's time, a dashed line for the limit as it is set now (the agent doesn't keep past limits or extra time, so a bar above the line may just mean extra time that day), the week's total and daily average, and for a group its most used apps. The numbers come from the agent's own records on this computer; the server isn't asked. When the child also used another computer today, today's bar gets an asterisk and the window says that only this computer is counted. Back or Esc returns, and the window always opens on today.
+
 ## App usage
 
 Every 5 seconds the agent looks at the child's running processes and works out which app each belongs to — from the systemd unit the desktop starts apps in, the launch information GTK/GNOME-style desktops leave behind, or the process tree — and matches it to the app's menu entry. It is designed for any desktop with cgroup v2 (every current distribution) and has been tested on KDE Plasma and Hyprland; GNOME, Cinnamon, XFCE and others are covered by tests of their documented behaviour.

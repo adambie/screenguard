@@ -2,6 +2,7 @@
 //! settings. Plain Rust, no UI types, so it's unit tested.
 
 use common::child_usage::{ChildUsage, GroupUsageView};
+use common::usage_history::UsageHistory;
 use common::tray_settings::{is_block_list, unused_app, visible_counters, Counter, CounterMode, Theme, TraySettings};
 
 use crate::i18n::{fill, tr, K};
@@ -22,6 +23,7 @@ pub enum Glyph {
     Web = 1,
     Group = 2,
     App = 3,
+    Clock = 4,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +40,8 @@ pub struct Hero {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
+    /// What a click opens: `total`, `group:<id>` or `app:<id>` (as `Choice::key`).
+    pub key: String,
     pub glyph: Glyph,
     pub title: String,
     pub value: String,
@@ -155,10 +159,11 @@ fn group_row(lang: &str, g: &GroupUsageView) -> Row {
     let used = fmt_dur(g.used_seconds as i64);
     let glyph = glyph_for(g.builtin.as_deref());
     match g.limit_seconds {
-        Some(0) => Row { glyph, title: g.name.clone(), value: tr(lang, K::BlockedToday).into(), tone: Tone::Danger, progress: None, detail: String::new() },
+        Some(0) => Row { key: format!("group:{}", g.id), glyph, title: g.name.clone(), value: tr(lang, K::BlockedToday).into(), tone: Tone::Danger, progress: None, detail: String::new() },
         Some(l) => {
             let left = l as i64 - g.used_seconds as i64;
             Row {
+                key: format!("group:{}", g.id),
                 glyph,
                 title: g.name.clone(),
                 value: if left <= 0 { tr(lang, K::NoTimeLeft).into() } else { fill(lang, K::Left, &[("t", &fmt_dur(left))]) },
@@ -167,7 +172,7 @@ fn group_row(lang: &str, g: &GroupUsageView) -> Row {
                 detail: fill(lang, K::GroupUsedOf, &[("u", &used), ("l", &fmt_dur(l as i64))]),
             }
         }
-        None => Row { glyph, title: g.name.clone(), value: fill(lang, K::AppToday, &[("u", &used)]), tone: Tone::Muted, progress: None, detail: tr(lang, K::NoLimit).into() },
+        None => Row { key: format!("group:{}", g.id), glyph, title: g.name.clone(), value: fill(lang, K::AppToday, &[("u", &used)]), tone: Tone::Muted, progress: None, detail: tr(lang, K::NoLimit).into() },
     }
 }
 
@@ -196,6 +201,7 @@ pub fn dashboard(u: &ChildUsage, settings: &TraySettings, now: u64) -> Dashboard
             Counter::App(a) => {
                 let group = a.group_id.as_ref().and_then(|id| u.groups.iter().find(|g| &g.id == id));
                 rows.push(Row {
+                    key: format!("app:{}", a.id),
                     glyph: Glyph::App,
                     title: a.name.clone(),
                     value: fill(lang, K::AppToday, &[("u", &fmt_dur(a.used_seconds as i64))]),
@@ -325,6 +331,183 @@ pub fn set_mode(s: &mut TraySettings, u: &ChildUsage, chosen: bool) {
     } else if !chosen {
         s.counters = CounterMode::Automatic;
     }
+}
+
+/// One day's bar in the week graph.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub label: String,
+    pub value: String,
+    /// Share of the graph's height, 0–1.
+    pub height: f32,
+    /// The limit line's share of the height, `None` = no line.
+    pub limit: Option<f32>,
+    pub today: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopApp {
+    pub name: String,
+    pub value: String,
+    /// Bar length against the most used app, 0–1.
+    pub share: f32,
+}
+
+/// The "last 7 days" view of one counter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Week {
+    pub glyph: Glyph,
+    pub title: String,
+    pub total: String,
+    pub average: String,
+    pub bars: Vec<Bar>,
+    /// Legend for the dashed line; empty = no limit drawn.
+    pub limit_legend: String,
+    /// "In group: Games" under an app's graph.
+    pub group_line: String,
+    pub top: Vec<TopApp>,
+    /// "* Only time on this computer is counted. …", when the child used another computer today.
+    pub footnote: String,
+}
+
+/// Rounds the graph's top up to a whole step, so bars and lines keep room.
+fn graph_top(max: u64) -> u64 {
+    let step = if max <= 3600 { 900 } else if max <= 3 * 3600 { 1800 } else { 3600 };
+    max.max(1).div_ceil(step) * step
+}
+
+/// "Mon" in the child's language, from YYYY-MM-DD.
+fn weekday_label(date: &str, lang: &str) -> String {
+    match chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+        Ok(d) => capitalize(&d.format_localized("%a", crate::i18n::chrono_locale(lang)).to_string().replace('.', "")),
+        Err(_) => String::new(),
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// The week view for `key` (`total`, `group:<id>`, `app:<id>`); `None` when
+/// the counter isn't known any more.
+pub fn week(h: &UsageHistory, u: &ChildUsage, s: &TraySettings, key: &str) -> Option<Week> {
+    let lang = u.language.as_str();
+    // (glyph, title, per-day seconds, per-day limit, today on all computers)
+    let (glyph, title, values, limits, all_today): (Glyph, String, Vec<u64>, Vec<Option<u64>>, Option<u64>) = if key == "total" {
+        (
+            Glyph::Clock,
+            tr(lang, K::WeekScreenTime).into(),
+            h.days.iter().map(|d| d.total_seconds).collect(),
+            h.days.iter().map(|d| d.limit_seconds.filter(|&l| l > 0)).collect(),
+            Some(u.total.used_seconds),
+        )
+    } else if let Some(id) = key.strip_prefix("group:") {
+        let live = u.groups.iter().find(|g| g.id == id);
+        let known = h.groups.iter().find(|g| g.id == id);
+        let (name, builtin) = match (known, live) {
+            (Some(g), _) => (g.name.clone(), g.builtin.clone()),
+            (None, Some(g)) => (g.name.clone(), g.builtin.clone()),
+            (None, None) => return None,
+        };
+        (
+            glyph_for(builtin.as_deref()),
+            name,
+            h.days.iter().map(|d| d.groups.get(id).copied().unwrap_or(0)).collect(),
+            h.days.iter().map(|d| d.group_limits.get(id).copied()).collect(),
+            live.map(|g| g.used_seconds),
+        )
+    } else {
+        let id = key.strip_prefix("app:")?;
+        let name = h
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| a.name.clone())
+            .or_else(|| u.apps.iter().find(|a| a.id == id).map(|a| a.name.clone()))
+            .or_else(|| s.app_names.get(id).cloned())?;
+        (Glyph::App, name, h.days.iter().map(|d| d.apps.get(id).copied().unwrap_or(0)).collect(), vec![None; h.days.len()], None)
+    };
+
+    let top = graph_top(values.iter().copied().chain(limits.iter().flatten().copied()).max().unwrap_or(0).max(900));
+    let last = values.len().saturating_sub(1);
+    // the server's figure for today (all computers) visibly above this computer's;
+    // apps have no such figure, so they go by the child's day as a whole
+    let elsewhere = match all_today {
+        Some(all) => common::usage_history::used_elsewhere(all, values.last().copied().unwrap_or(0), 0),
+        None => h.other_computers,
+    };
+    let star = if elsewhere { "*" } else { "" };
+    let bars = h
+        .days
+        .iter()
+        .zip(values.iter().zip(&limits))
+        .enumerate()
+        .map(|(i, (d, (&v, l)))| Bar {
+            label: if i == last { tr(lang, K::TodayShort).into() } else { weekday_label(&d.date, lang) },
+            value: if i == last { format!("{}{star}", fmt_dur(v as i64)) } else { fmt_dur(v as i64) },
+            height: (v as f32 / top as f32).clamp(0.0, 1.0),
+            limit: l.map(|l| (l as f32 / top as f32).clamp(0.0, 1.0)),
+            today: i == last,
+        })
+        .collect();
+    let sum: u64 = values.iter().sum();
+    let days = values.len().max(1) as u64;
+    let limit_legend = if limits.iter().all(Option::is_none) {
+        String::new()
+    } else if key == "total" {
+        tr(lang, K::DailyLimitLine).into()
+    } else {
+        tr(lang, K::GroupLimitLine).into()
+    };
+    let group_line = match key.strip_prefix("app:") {
+        Some(id) => h
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.group_id.as_ref())
+            .and_then(|g| h.groups.iter().find(|x| &x.id == g))
+            .map(|g| fill(lang, K::InGroup, &[("g", &g.name)]))
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let top_apps = match key.strip_prefix("group:") {
+        Some(id) => {
+            let mut apps: Vec<(String, u64)> = h
+                .apps
+                .iter()
+                .filter(|a| a.group_id.as_deref() == Some(id))
+                .map(|a| (a.name.clone(), h.days.iter().map(|d| d.apps.get(&a.id).copied().unwrap_or(0)).sum()))
+                .filter(|(_, secs)| *secs > 0)
+                .collect();
+            apps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            apps.truncate(3);
+            let most = apps.first().map_or(1, |a| a.1.max(1));
+            apps.into_iter()
+                .map(|(name, secs)| TopApp { name, value: fmt_dur(secs as i64), share: secs as f32 / most as f32 })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let footnote = if !elsewhere {
+        String::new()
+    } else {
+        match all_today {
+            Some(t) => format!("{}\n{}", tr(lang, K::OnlyHere), fill(lang, K::AllToday, &[("t", &fmt_dur(t as i64))])),
+            None => tr(lang, K::OnlyHere).into(),
+        }
+    };
+    Some(Week {
+        glyph,
+        title,
+        total: fmt_dur(sum as i64),
+        average: fmt_dur((sum / days) as i64),
+        bars,
+        limit_legend,
+        group_line,
+        top: top_apps,
+        footnote,
+    })
 }
 
 #[cfg(test)]
@@ -479,4 +662,100 @@ mod tests {
         set_mode(&mut s, &u, true);
         assert_eq!(s.groups, ["school"], "earlier choice is kept");
     }
+    fn history(other: bool) -> UsageHistory {
+        use common::usage_history::{HistoryApp, HistoryDay, HistoryGroup};
+        // 2026-12-17 is a Thursday; today is Wednesday 2026-12-23
+        let days = (17..=23)
+            .map(|d| HistoryDay {
+                date: format!("2026-12-{d}"),
+                total_seconds: if d == 21 { 0 } else { 3600 + (d as u64 - 17) * 600 },
+                limit_seconds: Some(2 * 3600),
+                groups: [("games".to_string(), 1800)].into(),
+                group_limits: [("games".to_string(), 3600)].into(),
+                apps: [("desktop:mc".to_string(), 1200), ("desktop:kart".to_string(), 600)].into(),
+            })
+            .collect();
+        UsageHistory {
+            days,
+            groups: vec![HistoryGroup { id: "games".into(), name: "Games".into(), builtin: Some("games".into()) }],
+            apps: vec![
+                HistoryApp { id: "desktop:mc".into(), name: "Minecraft".into(), group_id: Some("games".into()) },
+                HistoryApp { id: "desktop:kart".into(), name: "Kart".into(), group_id: Some("games".into()) },
+            ],
+            other_computers: other,
+        }
+    }
+
+    #[test]
+    fn week_of_total_screen_time() {
+        let w = week(&history(false), &usage(), &TraySettings::default(), "total").unwrap();
+        assert_eq!(w.glyph, Glyph::Clock);
+        let labels: Vec<&str> = w.bars.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Today"]);
+        assert_eq!(w.bars[4].value, "0m");
+        assert_eq!(w.bars[4].height, 0.0);
+        // tallest day 2h, limit 2h: the graph tops at 2h, so both reach the top
+        assert_eq!(w.bars[6].value, "2h 00m");
+        assert_eq!(w.bars[6].height, 1.0);
+        assert_eq!(w.bars[6].limit, Some(1.0));
+        assert!(w.bars[6].today && !w.bars[5].today);
+        assert_eq!(w.limit_legend, "Daily limit (as set now)");
+        assert!(w.footnote.is_empty() && w.top.is_empty());
+    }
+
+    #[test]
+    fn week_of_a_group_lists_its_most_used_apps() {
+        let w = week(&history(false), &usage(), &TraySettings::default(), "group:games").unwrap();
+        assert_eq!((w.title.as_str(), w.glyph), ("Games", Glyph::Games));
+        assert_eq!(w.total, "3h 30m");
+        assert_eq!(w.average, "30m");
+        let top: Vec<(&str, &str)> = w.top.iter().map(|a| (a.name.as_str(), a.value.as_str())).collect();
+        assert_eq!(top, [("Minecraft", "2h 20m"), ("Kart", "1h 10m")]);
+        assert_eq!(w.top[1].share, 0.5);
+        assert_eq!(w.limit_legend, "Group limit (as set now)");
+    }
+
+    #[test]
+    fn week_of_an_app_has_no_limit_and_names_its_group() {
+        let w = week(&history(false), &usage(), &TraySettings::default(), "app:desktop:mc").unwrap();
+        assert!(w.limit_legend.is_empty());
+        assert!(w.bars.iter().all(|b| b.limit.is_none()));
+        assert_eq!(w.group_line, "In group: Games");
+        assert!(week(&history(false), &usage(), &TraySettings::default(), "app:desktop:gone").is_none());
+    }
+
+    #[test]
+    fn other_computers_star_today_and_explain() {
+        let mut u = usage();
+        u.language = "pl".into();
+        u.total.used_seconds = 3 * 3600;
+        let w = week(&history(true), &u, &TraySettings::default(), "total").unwrap();
+        assert_eq!(w.bars[6].value, "2h 00m*");
+        assert_eq!(w.bars[5].value, "1h 50m", "only today carries the star");
+        assert_eq!(w.footnote, "* Liczony jest tylko czas na tym komputerze.\nDziś na wszystkich komputerach: 3h 00m");
+        // games: 45m on all computers against 30m here
+        let g = week(&history(true), &u, &TraySettings::default(), "group:games").unwrap();
+        assert_eq!(g.bars[6].value, "30m*");
+        // a group whose numbers match gets no star, even on a day with other computers
+        u.groups[0].used_seconds = 1800;
+        let g = week(&history(true), &u, &TraySettings::default(), "group:games").unwrap();
+        assert_eq!((g.bars[6].value.as_str(), g.footnote.as_str()), ("30m", ""));
+        let a = week(&history(true), &u, &TraySettings::default(), "app:desktop:mc").unwrap();
+        assert_eq!(a.footnote, "* Liczony jest tylko czas na tym komputerze.");
+    }
+
+    #[test]
+    fn graph_top_rounds_up() {
+        assert_eq!(graph_top(0), 900);
+        assert_eq!(graph_top(3000), 3600);
+        assert_eq!(graph_top(3700), 5400);
+        assert_eq!(graph_top(4 * 3600 + 1), 5 * 3600);
+    }
+
+    #[test]
+    fn rows_carry_the_key_a_click_opens() {
+        let d = dashboard(&usage(), &TraySettings::default(), NOW);
+        assert!(d.rows.iter().all(|r| r.key.starts_with("group:")));
+    }
 }
+

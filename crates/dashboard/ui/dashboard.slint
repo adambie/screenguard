@@ -21,6 +21,8 @@ export global Theme {
     out property <color> warn-text: dark ? #fbbf24 : #b45309;
     out property <color> danger-text: dark ? #f87171 : #b91c1c;
     out property <color> accent-text: dark ? #60a5fa : #1d4ed8;
+    // earlier days' bars in the week graph
+    out property <color> accent-soft: dark ? #2f4a8a : #93b4f5;
     out property <length> radius: 8px;
 
     public pure function tone-color(t: int) -> color {
@@ -51,6 +53,7 @@ export struct HeroData {
 }
 
 export struct RowData {
+    key: string,
     glyph: int,
     title: string,
     value: string,
@@ -58,6 +61,31 @@ export struct RowData {
     has-progress: bool,
     progress: float,
     detail: string,
+}
+
+export struct BarData {
+    label: string,
+    value: string,
+    height: float,
+    has-limit: bool,
+    limit: float,
+    today: bool,
+}
+
+export struct TopAppData {
+    name: string,
+    value: string,
+    share: float,
+}
+
+export struct WeekData {
+    glyph: int,
+    title: string,
+    total: string,
+    average: string,
+    limit-legend: string,
+    group-line: string,
+    footnote: string,
 }
 
 export struct ChoiceData {
@@ -85,6 +113,7 @@ component Glyph inherits Rectangle {
         commands: kind == 0 ? "M6 7h12a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4v-3a4 4 0 0 1 4-4zM7 11v3M5.5 12.5h3M16 11.5h.01M18 13.5h.01"
             : kind == 1 ? "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"
             : kind == 2 ? "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"
+            : kind == 4 ? "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18zM12 7v5l3 2"
             : "M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5l8-4.5M12 12v9";
     }
 }
@@ -94,6 +123,84 @@ component Card inherits Rectangle {
     border-color: Theme.border;
     border-width: 1px;
     border-radius: Theme.radius;
+}
+
+// A card that opens its last 7 days when clicked (or Enter / Space).
+component ClickCard inherits Card {
+    in property <bool> clickable;
+    in property <string> hint;
+    callback clicked;
+    background: clickable && ta.has-hover ? Theme.inset : Theme.card;
+    border-color: fs.has-focus ? Theme.accent : Theme.border;
+    border-width: fs.has-focus ? 2px : 1px;
+    accessible-role: button;
+    accessible-description: hint;
+    accessible-action-default => { if clickable { clicked(); } }
+    forward-focus: fs;
+    fs := FocusScope {
+        enabled: root.clickable;
+        key-pressed(e) => {
+            if e.text == " " || e.text == "\n" { clicked(); return accept; }
+            return reject;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Dashes across the parent: the week graph's limit line.
+component Dashes inherits Rectangle {
+    height: 2px;
+    property <int> n: max(2, floor(self.width / 8px));
+    for i in n: Rectangle {
+        x: i * (root.width / n);
+        width: root.width / n * 0.6;
+        height: 2px;
+        background: Theme.warn;
+    }
+}
+
+component WeekBar inherits VerticalLayout {
+    in property <BarData> bar;
+    spacing: 6px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    Text {
+        height: 16px;
+        text: bar.value;
+        font-size: 11px;
+        font-weight: 600;
+        color: bar.today ? Theme.text : Theme.muted;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        height: 140px;
+        Rectangle {
+            width: min(parent.width, 34px);
+            x: (parent.width - self.width) / 2;
+            height: bar.height > 0 ? max(3px, parent.height * bar.height) : 2px;
+            y: parent.height - self.height;
+            border-radius: bar.height > 0 ? 4px : 1px;
+            background: bar.height <= 0 ? Theme.border : bar.today ? Theme.accent : Theme.accent-soft;
+        }
+        if bar.has-limit: Dashes {
+            width: parent.width;
+            y: parent.height - parent.height * bar.limit - 1px;
+        }
+    }
+    Text {
+        height: 16px;
+        text: bar.label;
+        font-size: 12px;
+        font-weight: bar.today ? 700 : 500;
+        color: bar.today ? Theme.accent-text : Theme.soft;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
 }
 
 component Caption inherits Text {
@@ -274,7 +381,7 @@ component Segmented inherits Rectangle {
     }
 }
 
-component CounterCard inherits Card {
+component CounterCard inherits ClickCard {
     in property <RowData> item;
     VerticalLayout {
         padding: 16px;
@@ -321,7 +428,7 @@ component CounterCard inherits Card {
     }
 }
 
-component HeroCard inherits Card {
+component HeroCard inherits ClickCard {
     in property <HeroData> hero;
     in property <string> caption;
     HorizontalLayout {
@@ -426,6 +533,20 @@ export component DashboardWindow inherits Window {
     in property <HeroData> hero;
     in property <[RowData]> rows;
     in property <string> updated;
+    in property <bool> can-open;
+    in property <string> s-show-week;
+
+    // last 7 days of one counter
+    in-out property <bool> show-week: false;
+    in property <WeekData> week;
+    in property <[BarData]> week-bars;
+    in property <[TopAppData]> week-top;
+    in property <string> s-last-7-days;
+    in property <string> s-week-total;
+    in property <string> s-daily-average;
+    in property <string> s-most-used;
+    callback open-week(string);
+    callback close-week();
 
     // settings
     in-out property <bool> show-settings: false;
@@ -443,22 +564,43 @@ export component DashboardWindow inherits Window {
     callback set-open-at-login(bool);
     callback set-theme(int);
 
+    property <bool> sub-view: show-settings || show-week;
+    function go-back() {
+        if show-week {
+            show-week = false;
+            close-week();
+        } else {
+            show-settings = false;
+        }
+    }
+
+    keys := FocusScope {
+    // only catches Esc from the focused control; not a Tab stop of its own
+    focus-on-tab-navigation: false;
+    key-pressed(e) => {
+        if e.text == Key.Escape && sub-view { go-back(); return accept; }
+        return reject;
+    }
     VerticalLayout {
         // header
         Rectangle {
             background: Theme.card;
             HorizontalLayout {
-                padding-left: show-settings ? 8px : 20px;
+                padding-left: sub-view ? 8px : 20px;
                 padding-right: 8px;
                 padding-top: 10px;
                 padding-bottom: 10px;
                 spacing: 12px;
-                if show-settings: IconButton {
+                if sub-view: IconButton {
                     label: s-back;
                     icon: "M15 18l-6-6l6-6";
-                    clicked => { show-settings = false; }
+                    clicked => { go-back(); }
                 }
-                if !show-settings: VerticalLayout {
+                if show-week: VerticalLayout {
+                    alignment: center;
+                    Glyph { kind: week.glyph; }
+                }
+                if !sub-view: VerticalLayout {
                     alignment: center;
                     Image {
                         source: @image-url("icon.png");
@@ -471,15 +613,15 @@ export component DashboardWindow inherits Window {
                     alignment: center;
                     horizontal-stretch: 1;
                     Text {
-                        text: show-settings ? s-settings : greeting;
+                        text: show-week ? week.title : show-settings ? s-settings : greeting;
                         font-size: 15px;
                         font-weight: 600;
                         color: Theme.text;
                         overflow: elide;
                     }
-                    if !show-settings: Text { text: date-line; font-size: 12px; color: Theme.muted; }
+                    if !show-settings: Text { text: show-week ? s-last-7-days : date-line; font-size: 12px; color: Theme.muted; }
                 }
-                if !show-settings: IconButton {
+                if !sub-view: IconButton {
                     label: s-settings;
                     icon: "M12 9a3 3 0 1 0 0 6a3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3a1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5a1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8a1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1a1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5a1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z";
                     clicked => { show-settings = true; }
@@ -493,7 +635,7 @@ export component DashboardWindow inherits Window {
         }
 
         // main view
-        if !show-settings: ScrollView {
+        if !sub-view: ScrollView {
             vertical-stretch: 1;
             VerticalLayout {
                 padding: 16px;
@@ -510,16 +652,113 @@ export component DashboardWindow inherits Window {
                 if !offline && hero.visible: HeroCard {
                     hero: root.hero;
                     caption: s-screen-time;
+                    clickable: can-open;
+                    hint: s-show-week;
+                    clicked => { open-week("total"); keys.focus(); }
                 }
                 if !offline: VerticalLayout {
                     spacing: 12px;
-                    for r in rows: CounterCard { item: r; }
+                    for r in rows: CounterCard {
+                        item: r;
+                        clickable: can-open;
+                        hint: s-show-week;
+                        clicked => { open-week(r.key); keys.focus(); }
+                    }
                 }
                 if !offline && nothing-chosen: Text {
                     text: s-nothing;
                     color: Theme.muted;
                     wrap: word-wrap;
                     horizontal-alignment: center;
+                }
+            }
+        }
+
+        // last 7 days of one counter
+        if show-week: ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                alignment: start;
+                Card {
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 24px;
+                        alignment: start;
+                        VerticalLayout {
+                            spacing: 2px;
+                            Caption { text: s-week-total; }
+                            Text { text: week.total; font-size: 22px; font-weight: 700; color: Theme.text; }
+                        }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Caption { text: s-daily-average; }
+                            Text { text: week.average; font-size: 22px; font-weight: 700; color: Theme.text; }
+                        }
+                    }
+                }
+                Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        Rectangle {
+                            height: 184px;
+                            accessible-role: none;
+                            // grid: the graph's top and middle
+                            Rectangle { y: 22px; height: 1px; background: Theme.inset; }
+                            Rectangle { y: 92px; height: 1px; background: Theme.inset; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                for b in week-bars: WeekBar {
+                                    bar: b;
+                                    accessible-role: text;
+                                    accessible-label: b.label + ": " + b.value;
+                                }
+                            }
+                        }
+                        if week.limit-legend != "": HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Dashes { width: 18px; }
+                            }
+                            Text { text: week.limit-legend; font-size: 12px; color: Theme.muted; wrap: word-wrap; horizontal-stretch: 1; }
+                        }
+                        if week.group-line != "": Text { text: week.group-line; font-size: 13px; color: Theme.soft; wrap: word-wrap; }
+                    }
+                }
+                if week-top.length > 0: Card {
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        Caption { text: s-most-used; }
+                        for a in week-top: VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: a.name; font-size: 14px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
+                                Text { text: a.value; font-size: 14px; font-weight: 600; color: Theme.soft; }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.inset;
+                                Rectangle {
+                                    x: 0;
+                                    width: parent.width * a.share;
+                                    border-radius: 3px;
+                                    background: Theme.accent-soft;
+                                }
+                            }
+                        }
+                    }
+                }
+                if week.footnote != "": Text {
+                    text: week.footnote;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -633,4 +872,5 @@ export component DashboardWindow inherits Window {
             }
         }
     }
+}
 }
