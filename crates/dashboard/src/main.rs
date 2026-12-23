@@ -273,7 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         usage.updated_at = now();
         let m = Model { usage, settings: TraySettings::load(), system_dark: false };
         let w = DashboardWindow::new()?;
-        w.set_version(concat!("ScreenGuard ", env!("SCREENGUARD_VERSION")).into());
+        w.set_version(env!("SCREENGUARD_VERSION").into());
         w.set_show_settings(args.iter().any(|a| a == "--settings"));
         render(&w, &m, "Ola");
         w.run()?;
@@ -315,7 +315,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let name = Rc::new(display_name(uid));
     let model = Arc::new(Mutex::new(Model { settings: TraySettings::load(), ..Default::default() }));
     let w = DashboardWindow::new()?;
-    w.set_version(concat!("ScreenGuard ", env!("SCREENGUARD_VERSION")).into());
+    w.set_version(env!("SCREENGUARD_VERSION").into());
     render(&w, &model.lock().unwrap(), &name);
 
     // settings callbacks: change, save, re-render
