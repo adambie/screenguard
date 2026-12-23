@@ -304,10 +304,10 @@ impl DbusMenu {
             1 => {
                 let url = self.server_url.lock().unwrap().clone();
                 if !url.is_empty() {
-                    let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+                    spawn_reaped(std::process::Command::new("xdg-open").arg(&url));
                 }
             }
-            3 => open_dashboard(),
+            3 => open_dashboard(false),
             99 => std::process::exit(0),
             _ => {}
         }
@@ -449,7 +449,7 @@ impl Sni {
 
     /// Left click: open the dashboard, or close it when it's open (#48).
     fn activate(&self, _x: i32, _y: i32) {
-        open_dashboard();
+        open_dashboard(true);
     }
     fn context_menu(&self, _x: i32, _y: i32) {}
     fn secondary_activate(&self, _x: i32, _y: i32) {}
@@ -474,16 +474,31 @@ impl Sni {
     ) -> zbus::Result<()>;
 }
 
-/// Starts `screenguard-dashboard` (next to this binary, else from PATH). A
-/// dashboard already running in the session takes it as a toggle and closes.
-fn open_dashboard() {
+/// Starts `screenguard-dashboard` (next to this binary, else from PATH). With
+/// `toggle` (a click on the icon) a dashboard already open closes; otherwise
+/// (the menu, login) it is shown again.
+fn open_dashboard(toggle: bool) {
     let next_to_us = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("screenguard-dashboard")))
         .filter(|p| p.exists());
-    let cmd = next_to_us.unwrap_or_else(|| "screenguard-dashboard".into());
-    if let Err(e) = std::process::Command::new(&cmd).spawn() {
-        eprintln!("Could not start {}: {e}", cmd.display());
+    let path = next_to_us.unwrap_or_else(|| "screenguard-dashboard".into());
+    let mut cmd = std::process::Command::new(&path);
+    if toggle {
+        cmd.arg("--toggle");
+    }
+    spawn_reaped(&mut cmd);
+}
+
+/// Spawns and waits in a thread, so the exited child doesn't stay a zombie.
+fn spawn_reaped(cmd: &mut std::process::Command) {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("Could not start {:?}: {e}", cmd.get_program()),
     }
 }
 
@@ -579,8 +594,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let emitter = iface_ref.signal_emitter().clone();
 
-    if TraySettings::load().open_at_login {
-        open_dashboard();
+    // not when the agent restarted the tray mid-session (after an update)
+    let at_login = !std::env::args().any(|a| a == "--started-by-agent");
+    if at_login && TraySettings::load().open_at_login {
+        open_dashboard(false);
     }
 
     // Poll agent every 2 s and push SNI signals on change.

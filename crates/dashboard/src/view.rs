@@ -2,7 +2,7 @@
 //! settings. Plain Rust, no UI types, so it's unit tested.
 
 use common::child_usage::{ChildUsage, GroupUsageView};
-use common::tray_settings::{is_block_list, visible_counters, Counter, CounterMode, Theme, TraySettings};
+use common::tray_settings::{is_block_list, unused_app, visible_counters, Counter, CounterMode, Theme, TraySettings};
 
 use crate::i18n::{fill, tr, K};
 
@@ -63,6 +63,9 @@ pub const STALE_AFTER: u64 = 120;
 /// "1h 25m", "25m", "<1m" — the tray's format.
 pub fn fmt_dur(secs: i64) -> String {
     let secs = secs.max(0);
+    if secs == 0 {
+        return "0m".into();
+    }
     if secs < 60 {
         return "<1m".into();
     }
@@ -252,9 +255,12 @@ pub fn settings_view(u: &ChildUsage, s: &TraySettings) -> SettingsView {
                 checked: if auto { g.limit_seconds.is_some() && !is_block_list(g) } else { s.groups.contains(&g.id) },
             })
             .collect(),
+        // today's apps, then chosen ones not used yet today (so they can be unticked)
         apps: u
             .apps
             .iter()
+            .cloned()
+            .chain(s.apps.iter().filter(|id| !u.apps.iter().any(|a| &a.id == *id)).map(|id| unused_app(s, id)))
             .map(|a| Choice {
                 key: format!("app:{}", a.id),
                 label: a.name.clone(),
@@ -293,6 +299,13 @@ pub fn toggle(s: &mut TraySettings, u: &ChildUsage, key: &str, on: bool) {
         set(&mut s.groups, id);
     } else if let Some(id) = key.strip_prefix("app:") {
         set(&mut s.apps, id);
+        if on {
+            if let Some(a) = u.apps.iter().find(|a| a.id == id) {
+                s.app_names.insert(id.to_string(), a.name.clone());
+            }
+        } else {
+            s.app_names.remove(id);
+        }
     }
 }
 
@@ -338,6 +351,7 @@ mod tests {
 
     #[test]
     fn durations() {
+        assert_eq!(fmt_dur(0), "0m");
         assert_eq!(fmt_dur(30), "<1m");
         assert_eq!(fmt_dur(25 * 60), "25m");
         assert_eq!(fmt_dur(85 * 60), "1h 25m");
@@ -436,6 +450,22 @@ mod tests {
         assert!(!v.chosen_mode && v.total.checked);
         assert_eq!(v.groups.iter().map(|c| c.checked).collect::<Vec<_>>(), [true, true, false, true]);
         assert!(!v.apps[0].checked);
+    }
+
+    #[test]
+    fn ticked_app_stays_listed_the_next_day() {
+        let mut s = TraySettings::default();
+        toggle(&mut s, &usage(), "app:desktop:mc", true);
+        assert_eq!(s.app_names.get("desktop:mc").map(String::as_str), Some("Minecraft"));
+        let mut tomorrow = usage();
+        tomorrow.apps.clear();
+        let d = dashboard(&tomorrow, &s, NOW);
+        let row = d.rows.iter().find(|r| r.title == "Minecraft").expect("still shown");
+        assert_eq!(row.value, "0m today");
+        let v = settings_view(&tomorrow, &s);
+        assert!(v.apps.iter().any(|c| c.label == "Minecraft" && c.checked), "still untickable");
+        toggle(&mut s, &tomorrow, "app:desktop:mc", false);
+        assert!(s.apps.is_empty() && s.app_names.is_empty());
     }
 
     #[test]

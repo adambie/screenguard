@@ -43,7 +43,9 @@ trait PortalSettings {
     fn read(&self, namespace: &str, key: &str) -> zbus::Result<zbus::zvariant::OwnedValue>;
 }
 
-/// The running dashboard's interface: a second start toggles it closed.
+/// The running dashboard's interface. A second start with `--toggle` (a click on
+/// the tray icon) closes it; without (the menu, login) it replaces it, because
+/// on Wayland only a new window comes to the front, an open one can't be raised.
 struct Running;
 
 #[interface(name = "org.screenguard.Dashboard1")]
@@ -278,21 +280,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // One dashboard per session: a second start closes the first (tray toggle).
+    // One dashboard per session: a click on the icon (`--toggle`) closes an open
+    // one; any other start closes it and takes its place.
+    let toggle = args.iter().any(|a| a == "--toggle");
     let session = rt.block_on(async {
         let conn = Connection::session().await?;
         use zbus::fdo::{RequestNameFlags, RequestNameReply};
-        match conn.request_name_with_flags(BUS_NAME, RequestNameFlags::DoNotQueue.into()).await {
-            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
-                conn.object_server().at(BUS_PATH, Running).await?;
-                Ok::<_, zbus::Error>(Some(conn))
+        let mut asked = false;
+        for _ in 0..40 {
+            match conn.request_name_with_flags(BUS_NAME, RequestNameFlags::DoNotQueue.into()).await {
+                Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
+                    conn.object_server().at(BUS_PATH, Running).await?;
+                    return Ok::<_, zbus::Error>(Some(conn));
+                }
+                Ok(_) | Err(zbus::Error::NameTaken) => {
+                    if !asked {
+                        RunningProxy::new(&conn).await?.toggle().await?;
+                        asked = true;
+                        if toggle {
+                            return Ok(None);
+                        }
+                    }
+                    // wait for the old window to quit and free the name
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => return Err(e),
             }
-            Ok(_) | Err(zbus::Error::NameTaken) => {
-                RunningProxy::new(&conn).await?.toggle().await?;
-                Ok(None)
-            }
-            Err(e) => Err(e),
         }
+        Ok(None)
     })?;
     let Some(session) = session else { return Ok(()) };
 
