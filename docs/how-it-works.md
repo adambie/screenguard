@@ -49,7 +49,7 @@ The agent keeps the last rules it received (for `cache_ttl_hours`, 48 by default
 
 ## Locking
 
-Screen time counts while the child is active at the computer: the session is unlocked and not idle. When the day's time runs out, or the time is outside every allowed window, the agent locks all the child's graphical sessions. Before that it warns on the desktop (15, 5 and 1 minute before by default), in the profile's notification language.
+Screen time counts while the child is active at the computer: the session is unlocked and not idle. When the day's time runs out, or the time is outside every allowed window, the agent locks all the child's graphical sessions. Before that it warns on the desktop (15, 5 and 1 minute before by default), in the profile's notification language. Warnings 5 minutes or less before the end are critical notifications with a warning sound: they show over full-screen games and videos, stay until dismissed, and tell the child to save their game or work. Each new notice replaces the previous one, so none waits unseen behind an older banner.
 
 Each profile has two locking modes (**Lock behavior** on the profile page):
 
@@ -59,6 +59,12 @@ Each profile has two locking modes (**Lock behavior** on the profile page):
 In both modes **Lock** on the profile page zeroes the remaining time for today.
 
 Time windows are entered in the installation's time zone (Settings → Timezone) and converted to each computer's time zone.
+
+## What the child sees
+
+The tray icon is ScreenGuard's padlock: blue with a bar for the share of today's time left, amber at 15 minutes or less, red with the number of minutes in the last 9, red when locked, green on a day without a limit, grey when the agent can't be reached. Where the panel can show text (GNOME with AppIndicator, XFCE, Cinnamon, MATE) the countdown is next to it; the tooltip also lists app groups with a limit.
+
+**Show my time** in the tray's menu (or a click on the icon, on GNOME a double click) opens a small window: the day's time left and used, when the allowed window ends, and a card per app group or app. In its settings the child chooses what it shows (automatically the total and every group with a limit today, or picked by hand, apps too), whether the countdown is shown next to the icon, whether the window opens at login, and light or dark. These are the child's own settings (`~/.config/screenguard/tray.toml`); they change only what the child sees, never a limit.
 
 ## App usage
 
@@ -79,7 +85,7 @@ The agent keeps 35 days of app usage locally and sends day totals once a minute.
 
 Each app is in at most one group. An app placed in a group by hand stays there; otherwise the first group whose rules match takes it (the ready-made groups use menu categories, Steam and Minecraft). Group time is counted once while any app of the group is open, across all the child's computers, and also counts toward the daily screen-time limit.
 
-When a group's time runs out the child gets warnings, then "*Dota 2 will close in 10 seconds*", and the app is closed: it is asked to quit (SIGTERM to its main process, as at logout — browsers may offer to restore the session next time) and forced after 10 more seconds if it doesn't. Starting it again closes it right away. On a blocked day, and for apps in **Blocked**, the app is closed at once. Only the app's own processes are closed — never other apps, the desktop, or other users' programs.
+When a group's time runs out the child gets warnings, then "*Dota 2 will close in 10 seconds*", and the app is closed: it is asked to quit (SIGTERM to its main process, as at logout — browsers may offer to restore the session next time) and forced after 10 more seconds if it doesn't. Starting it again closes it right away. On a blocked day, and for apps in **Blocked**, the app is closed at once; for an app in Blocked the child is told "*Firefox is blocked — Your parents blocked this app.*" Only the app's own processes are closed — never other apps, the desktop, or other users' programs.
 
 ## Blocking new apps
 
