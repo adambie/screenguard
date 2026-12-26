@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Please run as root: sudo screenguard-install" >&2
+    exit 1
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+    echo "Required command not found: curl" >&2
+    exit 1
+fi
+
+exec bash -o pipefail -c \
+    'curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | bash -s -- "$@"' \
+    screenguard-install "$@"
