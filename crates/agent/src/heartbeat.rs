@@ -639,17 +639,23 @@ impl HeartbeatLoop {
                     tracing::info!("uid={}: app group '{}' has no time left today", u.uid, g.name);
                 }
             }
-            let thresholds = db.get_cached_enforcement(u.uid).map(|e| e.warning_thresholds).unwrap_or_default();
+            let (thresholds, warnings) = db
+                .get_cached_enforcement(u.uid)
+                .map(|e| (e.warning_thresholds, e.warnings))
+                .unwrap_or_default();
             let warned = self.group_warned.entry(u.uid).or_default();
             for (group_id, left) in crate::app_limits::due_warnings(&s, in_use.get(&u.uid).unwrap_or(&no_groups), &thresholds, warned) {
                 let Some(g) = s.iter().find(|g| g.group_id == group_id) else { continue };
                 tracing::info!("uid={}: app group '{}' — {left}m left", u.uid, g.name);
                 // the group's apps close when its time is up: the last warnings say to save
-                let body = if left <= crate::dbus::CRITICAL_WARNING_MINUTES {
+                let time_left = crate::i18n::notif_group_warning_body(&u.language, left);
+                let built_in = if left <= crate::dbus::CRITICAL_WARNING_MINUTES {
                     crate::i18n::notif_group_warning_save_body(&u.language, left)
                 } else {
-                    crate::i18n::notif_group_warning_body(&u.language, left)
+                    time_left.clone()
                 };
+                let custom = crate::warnings::custom_message(&warnings, left);
+                let body = crate::warnings::compose_body(time_left, built_in, custom);
                 let _ = self.app_notice_tx.send((u.uid, g.name.clone(), body, crate::dbus::warning_style(left)));
             }
             if let Some(handle) = &self.status_handle {
@@ -1174,10 +1180,10 @@ impl HeartbeatLoop {
     }
 
     async fn fire_threshold_notifications(&mut self, uid: u32, remaining: i32) {
-        let (thresholds, language, preserve_tasks) = {
+        let (thresholds, warnings, language, preserve_tasks) = {
             let db = self.db.lock().await;
             db.get_cached_enforcement(uid)
-                .map(|e| (e.warning_thresholds, e.language, e.preserve_tasks_on_lock))
+                .map(|e| (e.warning_thresholds, e.warnings, e.language, e.preserve_tasks_on_lock))
                 .unwrap_or_default()
         };
         let notified = self.notified_thresholds.entry(uid).or_default();
@@ -1187,11 +1193,14 @@ impl HeartbeatLoop {
         tracing::info!("uid={uid}: warning threshold reached — {remaining}m remaining");
         let title = crate::i18n::notif_warning_title(&language).to_string();
         // the last warnings say to save when time's up will end the session
-        let body = if remaining <= crate::dbus::CRITICAL_WARNING_MINUTES && !preserve_tasks {
+        let time_left = crate::i18n::notif_warning_body(&language, remaining);
+        let built_in = if remaining <= crate::dbus::CRITICAL_WARNING_MINUTES && !preserve_tasks {
             crate::i18n::notif_warning_save_body(&language, remaining)
         } else {
-            crate::i18n::notif_warning_body(&language, remaining)
+            time_left.clone()
         };
+        let custom = crate::warnings::custom_message(&warnings, remaining);
+        let body = crate::warnings::compose_body(time_left, built_in, custom);
         let style = crate::dbus::warning_style(remaining);
         tokio::spawn(async move {
             crate::dbus::send_time_notice(uid, crate::dbus::TIME_CHANNEL, &title, &body, style).await;
