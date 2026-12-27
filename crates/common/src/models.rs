@@ -15,6 +15,17 @@ pub struct DailyLimit {
     pub allowed_minutes: u32,
 }
 
+/// One screen time warning, as a parent set it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Warning {
+    /// Minutes left when it fires.
+    pub minutes: u32,
+    /// Whether `message` is shown with it.
+    pub enabled: bool,
+    #[serde(default)]
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserConfig {
     pub local_uid: u32,
@@ -28,6 +39,10 @@ pub struct UserConfig {
     #[serde(default)]
     pub preserve_tasks_on_lock: bool,
     pub warning_thresholds_minutes: Vec<u32>,
+    /// What each warning says. `warning_thresholds_minutes` decides when one
+    /// fires; this is only looked up for the text. Empty from older servers.
+    #[serde(default)]
+    pub warnings: Vec<Warning>,
     #[serde(default = "default_lang")]
     pub language: String,
     #[serde(default)]
@@ -290,6 +305,25 @@ mod tests {
     }
 
     #[test]
+    fn user_config_without_warnings_gets_an_empty_list() {
+        let json = r#"{
+            "local_uid": 1000,
+            "profile_id": "00000000-0000-0000-0000-000000000001",
+            "status": "managed",
+            "schedules": [],
+            "daily_limits": [],
+            "adjustments_today": 0,
+            "adjustment_message": null,
+            "lockout_grace_minutes": 5,
+            "warning_thresholds_minutes": [15, 5, 1]
+        }"#;
+
+        let config: UserConfig = serde_json::from_str(json).unwrap();
+
+        assert!(config.warnings.is_empty());
+    }
+
+    #[test]
     fn user_config_serializes_preserve_tasks_setting() {
         let mut value = serde_json::json!({
             "local_uid": 1000,
@@ -306,6 +340,7 @@ mod tests {
         value["preserve_tasks_on_lock"] = serde_json::Value::Bool(false);
         value["language"] = serde_json::Value::String("en".to_string());
         value["blocked_domains"] = serde_json::json!([]);
+        value["warnings"] = serde_json::json!([]);
 
         assert_eq!(serde_json::to_value(config).unwrap(), value);
     }

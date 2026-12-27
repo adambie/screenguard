@@ -1607,6 +1607,7 @@ mod tests {
             lockout_grace_minutes: 5,
             preserve_tasks_on_lock: false,
             warning_thresholds_minutes: vec![15, 5, 1],
+            warnings: Vec::new(),
             language: "en".to_string(),
             blocked_domains: Vec::new(),
             app_groups: Vec::new(),

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub type DbPool = sqlx::AnyPool;
 
-const CURRENT_VERSION: i32 = 21;
+const CURRENT_VERSION: i32 = 22;
 
 // ── open / schema ─────────────────────────────────────────────────────────────
 
@@ -201,7 +201,8 @@ async fn create_tables(pool: &DbPool) -> Result<()> {
             profile_id              TEXT NOT NULL PRIMARY KEY REFERENCES user_profiles(id) ON DELETE CASCADE,
             lockout_grace_minutes   INTEGER NOT NULL DEFAULT 5,
             warning_thresholds      TEXT NOT NULL DEFAULT '15,5,1',
-            preserve_tasks_on_lock  INTEGER NOT NULL DEFAULT 0
+            preserve_tasks_on_lock  INTEGER NOT NULL DEFAULT 0,
+            warnings                TEXT
         )",
         "CREATE TABLE IF NOT EXISTS daily_usage (
             agent_user_id TEXT NOT NULL REFERENCES agent_users(id) ON DELETE CASCADE,
@@ -448,6 +449,7 @@ async fn run_migrations(pool: &DbPool, is_sqlite: bool) -> Result<()> {
     if v < 19 { apply_v19(pool).await?; v = 19; set_schema_version(pool, v).await?; }
     if v < 20 { apply_v20(pool).await?; v = 20; set_schema_version(pool, v).await?; }
     if v < 21 { apply_v21(pool).await?; v = 21; set_schema_version(pool, v).await?; }
+    if v < 22 { apply_v22(pool).await?; v = 22; set_schema_version(pool, v).await?; }
 
     Ok(())
 }
@@ -817,6 +819,16 @@ pub(crate) async fn apply_v21(pool: &DbPool) -> Result<()> {
     Ok(())
 }
 
+/// v22: what each screen time warning says (JSON). NULL until a parent saves
+/// the list: the warnings are then the times in `warning_thresholds`.
+pub(crate) async fn apply_v22(pool: &DbPool) -> Result<()> {
+    if sqlx::query("SELECT warnings FROM enforcement_settings LIMIT 0").execute(pool).await.is_err() {
+        sqlx::query("ALTER TABLE enforcement_settings ADD COLUMN warnings TEXT").execute(pool).await?;
+    }
+    tracing::info!("DB migration v22 applied (warning messages)");
+    Ok(())
+}
+
 // ── models ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -912,6 +924,7 @@ pub struct EnforcementSettings {
     pub lockout_grace_minutes: i32,
     pub preserve_tasks_on_lock: bool,
     pub warning_thresholds: Vec<i32>,
+    pub warnings: Vec<common::models::Warning>,
 }
 
 // ── admin_users ───────────────────────────────────────────────────────────────
@@ -1923,31 +1936,41 @@ pub async fn get_enforcement_settings(
     profile_id: Uuid,
 ) -> Result<EnforcementSettings> {
     let row = sqlx::query(
-        "SELECT lockout_grace_minutes, warning_thresholds, preserve_tasks_on_lock
+        "SELECT lockout_grace_minutes, warning_thresholds, preserve_tasks_on_lock, warnings
          FROM enforcement_settings WHERE profile_id=$1",
     )
     .bind(profile_id.to_string())
     .fetch_optional(pool)
     .await?;
 
-    let (grace, thresholds_str, preserve_i32) = match row {
+    let (grace, thresholds_str, preserve_i32, warnings_json) = match row {
         Some(r) => (
             r.get::<i32, _>("lockout_grace_minutes"),
             r.get::<String, _>("warning_thresholds"),
             r.get::<i32, _>("preserve_tasks_on_lock"),
+            r.try_get::<String, _>("warnings").ok(),
         ),
-        None => (5, "15,5,1".to_string(), 0),
+        None => (5, "15,5,1".to_string(), 0, None),
     };
 
-    let thresholds = thresholds_str
+    let thresholds: Vec<i32> = thresholds_str
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
+    let warnings = warnings_json
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_else(|| {
+            thresholds
+                .iter()
+                .map(|&t| common::models::Warning { minutes: t as u32, enabled: false, message: String::new() })
+                .collect()
+        });
 
     Ok(EnforcementSettings {
         lockout_grace_minutes: grace,
         preserve_tasks_on_lock: preserve_i32 != 0,
         warning_thresholds: thresholds,
+        warnings,
     })
 }
 
@@ -1978,6 +2001,24 @@ pub async fn set_lockout_grace_minutes(
     .bind(profile_id.to_string())
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// Stores the warnings and, in the same statement, the times they fire at.
+pub async fn set_warnings(
+    pool: &DbPool,
+    profile_id: Uuid,
+    warnings: &[common::models::Warning],
+) -> Result<()> {
+    let mut sorted = warnings.to_vec();
+    sorted.sort_by(|a, b| b.minutes.cmp(&a.minutes));
+    let times = sorted.iter().map(|w| w.minutes.to_string()).collect::<Vec<_>>().join(",");
+    sqlx::query("UPDATE enforcement_settings SET warnings=$1, warning_thresholds=$2 WHERE profile_id=$3")
+        .bind(serde_json::to_string(&sorted)?)
+        .bind(times)
+        .bind(profile_id.to_string())
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -2328,6 +2369,60 @@ mod tests {
 
     async fn test_pool() -> DbPool {
         open_in_memory().await
+    }
+
+    fn warning(minutes: u32, enabled: bool, message: &str) -> common::models::Warning {
+        common::models::Warning { minutes, enabled, message: message.to_string() }
+    }
+
+    #[tokio::test]
+    async fn a_profile_without_stored_warnings_derives_them_unticked() {
+        let pool = test_pool().await;
+        let id = create_profile(&pool, "Kid").await.unwrap().id;
+
+        let s = get_enforcement_settings(&pool, id).await.unwrap();
+
+        assert_eq!(s.warnings, vec![warning(15, false, ""), warning(5, false, ""), warning(1, false, "")]);
+    }
+
+    #[tokio::test]
+    async fn set_warnings_stores_messages_and_keeps_the_times_in_step() {
+        let pool = test_pool().await;
+        let id = create_profile(&pool, "Kid").await.unwrap().id;
+        let stored = vec![warning(15, false, ""), warning(2, true, "Save all work now!")];
+
+        set_warnings(&pool, id, &stored).await.unwrap();
+
+        let s = get_enforcement_settings(&pool, id).await.unwrap();
+        assert_eq!(s.warning_thresholds, vec![15, 2]);
+        assert_eq!(s.warnings, stored);
+    }
+
+    #[tokio::test]
+    async fn an_empty_warning_list_stays_empty() {
+        let pool = test_pool().await;
+        let id = create_profile(&pool, "Kid").await.unwrap().id;
+
+        set_warnings(&pool, id, &[]).await.unwrap();
+
+        let s = get_enforcement_settings(&pool, id).await.unwrap();
+        assert!(s.warnings.is_empty());
+        assert!(s.warning_thresholds.is_empty());
+    }
+
+    #[tokio::test]
+    async fn migration_22_adds_the_column_and_can_run_twice() {
+        let pool = test_pool().await;
+        let id = create_profile(&pool, "Kid").await.unwrap().id;
+        sqlx::query("ALTER TABLE enforcement_settings DROP COLUMN warnings").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE enforcement_settings SET warning_thresholds='15,5,2,1'").execute(&pool).await.unwrap();
+
+        apply_v22(&pool).await.unwrap();
+        apply_v22(&pool).await.unwrap();
+
+        let s = get_enforcement_settings(&pool, id).await.unwrap();
+        assert_eq!(s.warning_thresholds, vec![15, 5, 2, 1]);
+        assert_eq!(s.warnings.len(), 4);
     }
 
     async fn test_pool_before_v5() -> DbPool {
