@@ -233,7 +233,8 @@ Sent after `agent_hello` if agent's config version is stale, and whenever config
         "adjustments_today": 0,
         "lockout_grace_minutes": 5,
         "preserve_tasks_on_lock": false,
-        "warning_thresholds_minutes": [15, 5, 1]
+        "warning_thresholds_minutes": [15, 5, 1],
+        "warnings": [{ "minutes": 1, "enabled": true, "message": "Save your game now!" }]
       }
     ]
   }
@@ -341,6 +342,7 @@ pub struct UserConfig {
     pub lockout_grace_minutes: u32,
     pub preserve_tasks_on_lock: bool, // serde default: false
     pub warning_thresholds_minutes: Vec<u32>,
+    pub warnings: Vec<Warning>,       // serde default: empty; the text of each warning
 }
 
 pub struct LocalUser {

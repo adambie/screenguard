@@ -91,7 +91,7 @@ App time counts while an app is open and the child is active at the computer. On
 
 ## What the child sees
 
-On the child's computer the agent puts a ScreenGuard icon in the panel, with the time left next to it where the desktop allows. It turns amber at 15 minutes and red in the last minutes. Warnings appear before time runs out; the last ones, at 5 and 1 minute, stay on screen, show over full-screen games and play a sound, so there is time to save.
+On the child's computer the agent puts a ScreenGuard icon in the panel, with the time left next to it where the desktop allows. It turns amber at 15 minutes and red in the last minutes. Warnings appear before time runs out, by default at 15, 5 and 1 minute. Those at 5 minutes or less stay on screen, show over full-screen games and play a sound, so there is time to save. You can change the times for each child and add your own message to any of them under **Time warnings** on the profile page.
 
 A click on the icon, or **Show my time** in its menu, opens a small window with today's time left, when the allowed hours end, and a card per app group or app. A click on any card shows its last 7 days on this computer, with the limit and the most used apps of a group. From the window the child can ask you for more time, or to allow an app that was closed: requests reach you only when the child sends one on purpose, never because an app was opened by mistake. The child picks which counters to show and light or dark in the window's own settings; they change only what the child sees, never a limit.
 

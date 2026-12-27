@@ -49,7 +49,7 @@ The agent keeps the last rules it received (for `cache_ttl_hours`, 48 by default
 
 ## Locking
 
-Screen time counts while the child is active at the computer: the session is unlocked and not idle. When the day's time runs out, or the time is outside every allowed window, the agent locks all the child's graphical sessions. Before that it warns on the desktop (15, 5 and 1 minute before by default), in the profile's notification language. Warnings 5 minutes or less before the end are critical notifications with a warning sound: they show over full-screen games and videos, stay until dismissed, and tell the child to save their game or work. Each new notice replaces the previous one, so none waits unseen behind an older banner.
+Screen time counts while the child is active at the computer: the session is unlocked and not idle. When the day's time runs out, or the time is outside every allowed window, the agent locks all the child's graphical sessions. Before that it warns on the desktop (15, 5 and 1 minute before by default), in the profile's notification language. **Time warnings** on the profile page changes the times (up to 10, from 1 to 120 minutes) and adds your own message to any of them, shown under the time left and not translated. Warnings 5 minutes or less before the end are critical notifications with a warning sound: they show over full-screen games and videos, stay until dismissed, and tell the child to save their game or work when that would otherwise be lost (your own message takes the place of that sentence). Each new notice replaces the previous one, so none waits unseen behind an older banner.
 
 Each profile has two locking modes (**Lock behavior** on the profile page):
 

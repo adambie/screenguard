@@ -436,6 +436,7 @@ impl Db {
 /// groups, 3 = new-app approval). Config stored in an older format is re-requested on the next hello —
 /// otherwise an upgraded agent keeps the old cached config, without the new
 /// parts, until some setting changes on the server.
+// 4 added the warning messages.
 pub const CONFIG_FORMAT: i64 = 4;
 
 impl Db {
