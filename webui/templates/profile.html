@@ -407,6 +407,68 @@ SGDayRules.mount(document.getElementById('windowsRules'), {
   </div>
 </div>
 
+{% if warnings is not none %}
+<!-- ── screen time warnings ──────────────────────────────────────────── -->
+{% macro warning_row(n, minutes, enabled, message) %}
+<div class="row g-2 mb-2 align-items-center warning-row">
+  <div class="col-4 col-sm-2">
+    <input class="form-control form-control-sm" type="number" name="minutes-{{ n }}" min="1" max="120" value="{{ minutes }}"
+           aria-label="{{ t('profile.warning_minutes') }}" required>
+  </div>
+  <div class="col-8 col-sm-3">
+    <div class="form-check">
+      <input class="form-check-input" type="checkbox" id="warningEnabled{{ n }}" name="enabled-{{ n }}"{% if enabled %} checked{% endif %}>
+      <label class="form-check-label small" for="warningEnabled{{ n }}">{{ t('profile.warning_show_message') }}</label>
+    </div>
+  </div>
+  <div class="col">
+    <input class="form-control form-control-sm" type="text" name="message-{{ n }}" maxlength="200" value="{{ message }}"
+           aria-label="{{ t('profile.warning_message') }}" placeholder="{{ t('profile.warning_message') }}">
+  </div>
+  <div class="col-auto">
+    <button type="button" class="btn btn-outline-danger btn-sm warning-remove">{{ t('profile.warning_remove') }}</button>
+  </div>
+</div>
+{% endmacro %}
+<div class="card mb-4" id="warnings">
+  <div class="card-header">{{ t('profile.card_warnings') }}</div>
+  <div class="card-body">
+    <p class="text-secondary small">{{ t('profile.warnings_hint') }}</p>
+    <form method="post" action="{{ url_for('set_warnings', profile_id=profile.id) }}">
+      <div class="row g-2 small text-secondary mb-1">
+        <div class="col-4 col-sm-2">{{ t('profile.warning_minutes') }}</div>
+      </div>
+      <div id="warningRows">
+        {% for w in warnings %}{{ warning_row(loop.index0, w.minutes, w.enabled, w.message) }}{% endfor %}
+      </div>
+      <button type="button" class="btn btn-outline-secondary btn-sm" id="warningAdd">{{ t('profile.warning_add') }}</button>
+      <button class="btn btn-primary btn-sm">{{ t('profile.btn_save_warnings') }}</button>
+    </form>
+    <template id="warningTemplate">{{ warning_row('NEW', '', false, '') }}</template>
+  </div>
+</div>
+<script>
+(() => {
+  const rows = document.getElementById('warningRows');
+  const add = document.getElementById('warningAdd');
+  const template = document.getElementById('warningTemplate');
+  let next = rows.children.length;
+  const update = () => { add.disabled = rows.children.length >= 10; };
+  add.addEventListener('click', () => {
+    rows.insertAdjacentHTML('beforeend', template.innerHTML.replaceAll('NEW', next++));
+    update();
+  });
+  rows.addEventListener('click', e => {
+    const button = e.target.closest('.warning-remove');
+    if (!button) return;
+    button.closest('.warning-row').remove();
+    update();
+  });
+  update();
+})();
+</script>
+{% endif %}
+
 <div class="card mb-4">
   <div class="card-header">{{ t('profile.card_language') }}</div>
   <div class="card-body">

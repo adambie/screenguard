@@ -40,6 +40,9 @@ impl Db {
     fn migrate(&self) -> Result<()> {
         // Ignore errors — columns/tables already exist on fresh DBs created by create_schema.
         let _ = self.conn.execute_batch(
+            "ALTER TABLE cached_enforcement ADD COLUMN warnings TEXT NOT NULL DEFAULT '[]'",
+        );
+        let _ = self.conn.execute_batch(
             "ALTER TABLE cached_enforcement ADD COLUMN language TEXT NOT NULL DEFAULT 'en'",
         );
         let _ = self.conn.execute_batch(
@@ -229,6 +232,7 @@ impl Db {
                 lockout_grace_minutes   INTEGER NOT NULL DEFAULT 5,
                 warning_thresholds      TEXT NOT NULL DEFAULT '15,5,1',
                 preserve_tasks_on_lock  INTEGER NOT NULL DEFAULT 0,
+                warnings                TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY (local_uid)
             );
 
@@ -432,7 +436,8 @@ impl Db {
 /// groups, 3 = new-app approval). Config stored in an older format is re-requested on the next hello —
 /// otherwise an upgraded agent keeps the old cached config, without the new
 /// parts, until some setting changes on the server.
-pub const CONFIG_FORMAT: i64 = 3;
+// 4 added the warning messages.
+pub const CONFIG_FORMAT: i64 = 4;
 
 impl Db {
     /// The config version to report in `agent_hello`: 0 when the cached config
@@ -516,8 +521,8 @@ impl Db {
             tx.execute(
                 "INSERT OR REPLACE INTO cached_enforcement
                  (local_uid, lockout_grace_minutes, warning_thresholds, language, preserve_tasks_on_lock,
-                  parent_locked, parent_lock_until)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                  parent_locked, parent_lock_until, warnings)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     u.local_uid,
                     u.lockout_grace_minutes,
@@ -530,6 +535,7 @@ impl Db {
                     u.preserve_tasks_on_lock,
                     u.parent_lock.is_some(),
                     u.parent_lock.and_then(|l| l.until),
+                    serde_json::to_string(&u.warnings)?,
                 ],
             )?;
 
@@ -1191,6 +1197,7 @@ pub struct CachedLimit {
 pub struct CachedEnforcement {
     pub lockout_grace_minutes: u32,
     pub warning_thresholds: Vec<u32>,
+    pub warnings: Vec<common::models::Warning>,
     pub language: String,
     pub preserve_tasks_on_lock: bool,
     /// A parent's lock (#28), as last received from the server.
@@ -1210,6 +1217,7 @@ impl Default for CachedEnforcement {
         Self {
             lockout_grace_minutes: 5,
             warning_thresholds: vec![15, 5, 1],
+            warnings: Vec::new(),
             language: "en".to_string(),
             preserve_tasks_on_lock: false,
             parent_lock: None,
@@ -1272,7 +1280,19 @@ impl Db {
             .filter_map(|s| s.trim().parse().ok())
             .collect();
 
+        let warnings = self
+            .conn
+            .query_row(
+                "SELECT warnings FROM cached_enforcement WHERE local_uid = ?1",
+                params![uid],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default();
+
         Ok(CachedEnforcement {
+            warnings,
             lockout_grace_minutes: grace,
             warning_thresholds: thresholds,
             language,
@@ -1367,6 +1387,7 @@ mod tests {
             lockout_grace_minutes: 5,
             preserve_tasks_on_lock,
             warning_thresholds_minutes: vec![15, 5, 1],
+            warnings: Vec::new(),
             language: "en".to_string(),
             blocked_domains: Vec::new(),
             app_groups: Vec::new(),
@@ -1496,6 +1517,35 @@ mod tests {
         assert_eq!(db.get_config_version().unwrap(), 0);
         db.save_config_version(7).unwrap(); // the full push arrives
         assert_eq!(db.get_config_version().unwrap(), 7);
+    }
+
+    #[test]
+    fn warnings_are_cached_with_the_config() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        let warnings = vec![common::models::Warning { minutes: 2, enabled: true, message: "Save".into() }];
+        let mut cfg = user_config(1000, false);
+        cfg.warnings = warnings.clone();
+        db.apply_config_push(&[cfg]).unwrap();
+        assert_eq!(db.get_cached_enforcement(1000).unwrap().warnings, warnings);
+    }
+
+    #[test]
+    fn a_config_without_warnings_caches_none() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        db.apply_config_push(&[user_config(1000, false)]).unwrap();
+        assert!(db.get_cached_enforcement(1000).unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn a_database_from_an_older_agent_gains_the_column_and_asks_for_config_again() {
+        let db = Db::open(Some(":memory:")).unwrap();
+        db.conn.execute_batch("ALTER TABLE cached_enforcement DROP COLUMN warnings").unwrap();
+        db.save_config_version(7).unwrap();
+        db.conn.execute("UPDATE config_meta SET config_format = 3", []).unwrap();
+        db.migrate().unwrap();
+        assert_eq!(super::CONFIG_FORMAT, 4);
+        assert_eq!(db.get_config_version().unwrap(), 0);
+        db.apply_config_push(&[user_config(1000, false)]).unwrap();
     }
 
     #[test]

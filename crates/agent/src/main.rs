@@ -21,6 +21,7 @@ mod tray_start;
 mod usage_history;
 mod closed_apps;
 mod users;
+mod warnings;
 mod web_filter;
 mod ws_client;
 

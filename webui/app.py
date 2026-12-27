@@ -550,6 +550,8 @@ def profile_detail(profile_id):
                            status=status,
                            preserve_tasks_on_lock=data.get("preserve_tasks_on_lock", False),
                            lockout_grace_minutes=data.get("lockout_grace_minutes", 5),
+                           # None: an older server. A refused save shows what was typed.
+                           warnings=g.get("warning_draft", data.get("warnings")),
                            sites=sites,
                            admin_tz=admin_tz,
                            board=board,
@@ -913,6 +915,45 @@ def set_lock_behavior(profile_id):
     flash(t("flash.lock_behavior_saved") if (r and r.ok) else t("flash.lock_failed"),
           "success" if (r and r.ok) else "danger")
     return redirect(url_for("profile_detail", profile_id=profile_id))
+
+
+def warning_rows(form):
+    """The warning rows of the profile page, as typed.
+
+    Field names carry the row's number, so an unticked box (which a browser
+    doesn't send) can't shift the ticks onto other rows.
+    """
+    numbers = sorted(int(k.split("-", 1)[1]) for k in form
+                     if k.startswith("minutes-") and k.split("-", 1)[1].isdigit())
+    rows = ({"minutes": form.get(f"minutes-{n}", "").strip(),
+             "enabled": form.get(f"enabled-{n}") == "on",
+             "message": form.get(f"message-{n}", "").strip()} for n in numbers)
+    return [row for row in rows if row["minutes"] or row["message"]]
+
+
+def warnings_from_form(form):
+    """The warnings to save; raises ValueError on bad minutes."""
+    return [{**row, "minutes": int(row["minutes"])} for row in warning_rows(form)]
+
+
+@app.route("/profiles/<profile_id>/warnings", methods=["POST"])
+@require_login
+def set_warnings(profile_id):
+    try:
+        warnings = warnings_from_form(request.form)
+    except ValueError:
+        error = "flash.warnings_invalid"
+    else:
+        r = api("PATCH", f"/profiles/{profile_id}", json={"warnings": warnings})
+        if r is not None and r.ok:
+            flash(t("flash.warnings_saved"), "success")
+            return redirect(url_for("profile_detail", profile_id=profile_id))
+        refused = r is not None and r.status_code == 400
+        error = "flash.warnings_invalid" if refused else "flash.lock_failed"
+    # no redirect: the page is shown again with the rows as typed
+    flash(t(error), "danger")
+    g.warning_draft = warning_rows(request.form)
+    return profile_detail(profile_id)
 
 
 def site_state(profile_id):

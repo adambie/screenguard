@@ -29,6 +29,7 @@ def calls(monkeypatch):
         ("POST", "/auth/setup"): FakeResponse(201, {"message": "Admin account created"}),
         ("GET", "/settings"): FakeResponse(200, {"timezone": "Europe/Warsaw", "auto_update_agents": True}),
         ("PATCH", "/settings"): FakeResponse(200, {}),
+        ("GET", "/profiles/p1"): FakeResponse(200, {"profile": {"id": "p1", "display_name": "Kid", "language": "en"}}),
     }
 
     def fake_api(method, path, **kwargs):
@@ -102,6 +103,10 @@ def test_every_language_has_the_new_texts():
         "settings.card_updates", "settings.auto_update", "settings.auto_update_hint",
         "settings.server_version", "update.available", "update.agents_wait", "update.how",
         "agent.confirm_update_server_old",
+        "profile.card_warnings", "profile.warnings_hint", "profile.warning_minutes",
+        "profile.warning_show_message", "profile.warning_message", "profile.warning_add",
+        "profile.warning_remove", "profile.btn_save_warnings",
+        "flash.warnings_saved", "flash.warnings_invalid",
     ]
     folder = pathlib.Path(__file__).parent / "translations"
     for path in sorted(folder.glob("*.json")):
@@ -211,3 +216,79 @@ def test_every_language_has_the_same_texts():
     assert new
     for lang, have in keys.items():
         assert new <= have, lang
+
+
+# ── screen time warnings ─────────────────────────────────────────────────────
+
+def save_warnings(client, form):
+    logged_in(client)
+    return client.post("/profiles/p1/warnings", data=form)
+
+
+def test_saving_warnings_sends_every_row(client, calls):
+    save_warnings(client, {
+        "minutes-0": "15", "message-0": "",
+        "minutes-3": "2", "enabled-3": "on", "message-3": "Save all work now!",
+        "minutes-4": "", "message-4": "",
+    })
+    assert ("PATCH", "/profiles/p1", {"warnings": [
+        {"minutes": 15, "enabled": False, "message": ""},
+        {"minutes": 2, "enabled": True, "message": "Save all work now!"},
+    ]}) in calls
+
+
+def test_removing_every_warning_sends_an_empty_list(client, calls):
+    save_warnings(client, {})
+    assert ("PATCH", "/profiles/p1", {"warnings": []}) in calls
+
+
+@pytest.mark.parametrize("minutes", ["abc", "1.5", ""])
+def test_a_bad_minutes_value_saves_nothing(client, calls, minutes):
+    save_warnings(client, {"minutes-0": minutes, "message-0": "text"})
+    assert not any(method == "PATCH" for method, _, _ in calls)
+
+
+def profile_page(client, monkeypatch, **extra):
+    reply = {"profile": {"id": "p1", "display_name": "Kid", "language": "en"}, **extra}
+    monkeypatch.setattr(webui, "api", lambda method, path, **kw: FakeResponse(
+        200, reply if path == "/profiles/p1" else {}))
+    logged_in(client)
+    response = client.get("/profiles/p1")
+    assert response.status_code == 200
+    return response.get_data(as_text=True)
+
+
+def test_the_card_shows_each_warning_with_its_message_escaped(client, monkeypatch):
+    html = profile_page(client, monkeypatch,
+                        warnings=[{"minutes": 2, "enabled": True, "message": '<b>"x"</b>'}])
+    assert 'action="/profiles/p1/warnings"' in html
+    assert 'name="minutes-0" min="1" max="120" value="2"' in html
+    assert 'name="enabled-0" checked' in html
+    assert "<b>" not in html.split('id="warningRows"')[1].split("</form>")[0]
+    assert "&lt;b&gt;" in html
+
+
+def test_the_card_is_hidden_when_the_server_has_no_warnings(client, monkeypatch):
+    assert "/profiles/p1/warnings" not in profile_page(client, monkeypatch)
+
+
+@pytest.mark.parametrize("second_minutes", ["5", "abc"])  # refused by the server / by the page
+def test_a_refused_save_keeps_what_was_typed(client, monkeypatch, second_minutes):
+    def fake_api(method, path, **kwargs):
+        if method == "PATCH":
+            return FakeResponse(400, {"error": "each warning needs its own time"})
+        profile = {"profile": {"id": "p1", "display_name": "Kid", "language": "en"},
+                   "warnings": [{"minutes": 15, "enabled": False, "message": ""}]}
+        return FakeResponse(200, profile if path == "/profiles/p1" else {})
+
+    monkeypatch.setattr(webui, "api", fake_api)
+    response = save_warnings(client, {
+        "minutes-0": "5", "enabled-0": "on", "message-0": "Wrap up now",
+        "minutes-1": second_minutes, "message-1": "Unticked but typed",
+    })
+
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert 'value="Wrap up now"' in html and 'value="Unticked but typed"' in html
+    assert 'name="enabled-0" checked' in html and 'name="enabled-1" checked' not in html
+    assert "Could not save" in html

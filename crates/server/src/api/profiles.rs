@@ -5,6 +5,7 @@ use axum::{
 };
 use chrono::Local;
 use common::messages::{MSG_CONFIG_PUSH, MSG_NOTIFY_USER, MSG_REMAINING_UPDATE, NotifyUser, RemainingUpdate};
+use common::models::Warning;
 use common::protocol::WssMessage;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -54,6 +55,7 @@ pub async fn get_profile(
         "agent_users": users,
         "preserve_tasks_on_lock": enforcement.preserve_tasks_on_lock,
         "lockout_grace_minutes": enforcement.lockout_grace_minutes,
+        "warnings": enforcement.warnings,
     })))
 }
 
@@ -63,6 +65,36 @@ pub struct PatchProfileBody {
     pub language: Option<String>,
     pub preserve_tasks_on_lock: Option<bool>,
     pub lockout_grace_minutes: Option<u32>,
+    pub warnings: Option<Vec<Warning>>,
+}
+
+const MAX_WARNINGS: usize = 10;
+const MAX_WARNING_MINUTES: u32 = 120;
+const MAX_WARNING_MESSAGE_CHARS: usize = 200;
+
+/// Checks a parent's warning list and tidies it: longest time first, messages
+/// on one trimmed line, and no tick without a message.
+fn validate_warnings(warnings: Vec<Warning>) -> Result<Vec<Warning>, &'static str> {
+    if warnings.len() > MAX_WARNINGS {
+        return Err("at most 10 warnings");
+    }
+    let mut cleaned = Vec::with_capacity(warnings.len());
+    for w in warnings {
+        if !(1..=MAX_WARNING_MINUTES).contains(&w.minutes) {
+            return Err("warning minutes must be between 1 and 120");
+        }
+        let message: String = w.message.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let message = message.trim().to_string();
+        if message.chars().count() > MAX_WARNING_MESSAGE_CHARS {
+            return Err("warning messages are at most 200 characters");
+        }
+        cleaned.push(Warning { minutes: w.minutes, enabled: w.enabled && !message.is_empty(), message });
+    }
+    cleaned.sort_by_key(|w| std::cmp::Reverse(w.minutes));
+    if cleaned.windows(2).any(|pair| pair[0].minutes == pair[1].minutes) {
+        return Err("each warning needs its own time");
+    }
+    Ok(cleaned)
 }
 
 // ── parent lock (#28) ─────────────────────────────────────────────────────────
@@ -125,6 +157,10 @@ pub async fn patch_profile(
     Json(body): Json<PatchProfileBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     db::get_profile(&state.db, id).await.map_err(internal)?.ok_or_else(not_found)?;
+    // checked before any write, so a refused list changes nothing
+    let warnings = body.warnings.map(validate_warnings).transpose().map_err(|e| {
+        (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e })))
+    })?;
     if let Some(name) = &body.display_name {
         db::update_profile(&state.db, id, name).await.map_err(internal)?;
     }
@@ -138,6 +174,10 @@ pub async fn patch_profile(
     }
     if let Some(grace) = body.lockout_grace_minutes {
         db::set_lockout_grace_minutes(&state.db, id, grace).await.map_err(internal)?;
+        bump_and_propagate(&state, id).await.map_err(internal)?;
+    }
+    if let Some(warnings) = warnings {
+        db::set_warnings(&state.db, id, &warnings).await.map_err(internal)?;
         bump_and_propagate(&state, id).await.map_err(internal)?;
     }
     Ok(Json(serde_json::json!({ "message": "Profile updated" })))
@@ -490,12 +530,50 @@ pub async fn bump_and_propagate(state: &AppState, profile_id: Uuid) -> anyhow::R
 
 #[cfg(test)]
 mod tests {
-    use super::{lock_now_adjustment, PatchProfileBody};
+    use super::{lock_now_adjustment, validate_warnings, PatchProfileBody};
+    use common::models::Warning;
 
     #[test]
     fn older_patch_body_leaves_preserve_tasks_unchanged() {
         let body: PatchProfileBody = serde_json::from_str(r#"{"display_name":"Renamed"}"#).unwrap();
         assert!(body.preserve_tasks_on_lock.is_none());
+    }
+
+    fn warning(minutes: u32, enabled: bool, message: &str) -> Warning {
+        Warning { minutes, enabled, message: message.to_string() }
+    }
+
+    #[test]
+    fn warnings_are_trimmed_sorted_and_cleaned() {
+        let cleaned = validate_warnings(vec![
+            warning(1, true, "  Now!\n"),
+            warning(15, true, "   "),
+            warning(5, false, "kept"),
+        ]);
+        assert_eq!(
+            cleaned,
+            Ok(vec![warning(15, false, ""), warning(5, false, "kept"), warning(1, true, "Now!")])
+        );
+    }
+
+    #[test]
+    fn warnings_outside_the_limits_are_refused() {
+        let many = |n: u32| (1..=n).map(|m| warning(m, false, "")).collect::<Vec<_>>();
+        let long = |n: usize| vec![warning(5, true, &"é".repeat(n))];
+        assert!(validate_warnings(many(11)).is_err());
+        assert!(validate_warnings(vec![warning(0, false, "")]).is_err());
+        assert!(validate_warnings(vec![warning(121, false, "")]).is_err());
+        assert!(validate_warnings(vec![warning(5, false, ""), warning(5, true, "x")]).is_err());
+        assert!(validate_warnings(long(201)).is_err());
+        assert!(validate_warnings(many(10)).is_ok());
+        assert!(validate_warnings(vec![warning(120, false, "")]).is_ok());
+        assert!(validate_warnings(long(200)).is_ok());
+    }
+
+    #[test]
+    fn older_patch_body_leaves_warnings_unchanged() {
+        let body: PatchProfileBody = serde_json::from_str(r#"{"display_name":"Renamed"}"#).unwrap();
+        assert!(body.warnings.is_none());
     }
 
     #[test]
