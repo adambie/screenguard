@@ -550,6 +550,7 @@ def profile_detail(profile_id):
                            status=status,
                            preserve_tasks_on_lock=data.get("preserve_tasks_on_lock", False),
                            lockout_grace_minutes=data.get("lockout_grace_minutes", 5),
+                           warnings=data.get("warnings"),  # None: an older server
                            sites=sites,
                            admin_tz=admin_tz,
                            board=board,
@@ -913,6 +914,43 @@ def set_lock_behavior(profile_id):
     flash(t("flash.lock_behavior_saved") if (r and r.ok) else t("flash.lock_failed"),
           "success" if (r and r.ok) else "danger")
     return redirect(url_for("profile_detail", profile_id=profile_id))
+
+
+def warnings_from_form(form):
+    """The warning rows of the profile page; raises ValueError on bad minutes.
+
+    Field names carry the row's number, so an unticked box (which a browser
+    doesn't send) can't shift the ticks onto other rows.
+    """
+    rows = []
+    numbers = sorted(int(k.split("-", 1)[1]) for k in form
+                     if k.startswith("minutes-") and k.split("-", 1)[1].isdigit())
+    for n in numbers:
+        minutes = form.get(f"minutes-{n}", "").strip()
+        message = form.get(f"message-{n}", "").strip()
+        if not minutes and not message:
+            continue
+        rows.append({"minutes": int(minutes), "enabled": form.get(f"enabled-{n}") == "on",
+                     "message": message})
+    return rows
+
+
+@app.route("/profiles/<profile_id>/warnings", methods=["POST"])
+@require_login
+def set_warnings(profile_id):
+    back = redirect(url_for("profile_detail", profile_id=profile_id))
+    try:
+        warnings = warnings_from_form(request.form)
+    except ValueError:
+        flash(t("flash.warnings_invalid"), "danger")
+        return back
+    r = api("PATCH", f"/profiles/{profile_id}", json={"warnings": warnings})
+    if r is not None and r.ok:
+        flash(t("flash.warnings_saved"), "success")
+    else:
+        refused = r is not None and r.status_code == 400
+        flash(t("flash.warnings_invalid" if refused else "flash.lock_failed"), "danger")
+    return back
 
 
 def site_state(profile_id):
