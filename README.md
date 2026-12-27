@@ -100,6 +100,19 @@ A click on the icon, or **Show my time** in its menu, opens a small window with 
   <img src="docs/screenshots/child-window-light.png" alt="The child's window: 51 minutes left of 2 hours today, Games 34 minutes left, Web browsers 38 minutes left; next to it the Games group's last 7 days as bars against its daily limit, with Minecraft, SuperTuxKart and Chess as the most used apps">
 </picture>
 
+Each warning can carry your own words. For example:
+
+| Minutes left | Show message | Message |
+|---|---|---|
+| 15 | no | Start wrapping up soon. |
+| 5 | yes | Finish up and get ready to save. |
+| 2 | yes | Save now and close your apps. |
+| 1 | yes | Save and log off immediately. |
+
+The child sees a ticked message under the time left. An unticked row warns with the standard text.
+
+<img src="docs/screenshots/web-time-warnings-dark.png" alt="Time warnings card: rows for 15, 5, 2 and 1 minutes left, each with a tick to show a message, the message and a Remove button">
+
 ---
 
 # Getting started
