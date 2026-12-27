@@ -29,6 +29,7 @@ def calls(monkeypatch):
         ("POST", "/auth/setup"): FakeResponse(201, {"message": "Admin account created"}),
         ("GET", "/settings"): FakeResponse(200, {"timezone": "Europe/Warsaw", "auto_update_agents": True}),
         ("PATCH", "/settings"): FakeResponse(200, {}),
+        ("GET", "/profiles/p1"): FakeResponse(200, {"profile": {"id": "p1", "display_name": "Kid", "language": "en"}}),
     }
 
     def fake_api(method, path, **kwargs):
@@ -269,3 +270,25 @@ def test_the_card_shows_each_warning_with_its_message_escaped(client, monkeypatc
 
 def test_the_card_is_hidden_when_the_server_has_no_warnings(client, monkeypatch):
     assert "/profiles/p1/warnings" not in profile_page(client, monkeypatch)
+
+
+@pytest.mark.parametrize("second_minutes", ["5", "abc"])  # refused by the server / by the page
+def test_a_refused_save_keeps_what_was_typed(client, monkeypatch, second_minutes):
+    def fake_api(method, path, **kwargs):
+        if method == "PATCH":
+            return FakeResponse(400, {"error": "each warning needs its own time"})
+        profile = {"profile": {"id": "p1", "display_name": "Kid", "language": "en"},
+                   "warnings": [{"minutes": 15, "enabled": False, "message": ""}]}
+        return FakeResponse(200, profile if path == "/profiles/p1" else {})
+
+    monkeypatch.setattr(webui, "api", fake_api)
+    response = save_warnings(client, {
+        "minutes-0": "5", "enabled-0": "on", "message-0": "Wrap up now",
+        "minutes-1": second_minutes, "message-1": "Unticked but typed",
+    })
+
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert 'value="Wrap up now"' in html and 'value="Unticked but typed"' in html
+    assert 'name="enabled-0" checked' in html and 'name="enabled-1" checked' not in html
+    assert "Could not save" in html
