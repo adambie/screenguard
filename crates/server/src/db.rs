@@ -2503,6 +2503,7 @@ mod tests {
             .await
             .unwrap();
         apply_v5(&pool).await.unwrap();
+        apply_v22(&pool).await.unwrap(); // the settings query reads today's columns
 
         assert!(!get_enforcement_settings(&pool, id).await.unwrap().preserve_tasks_on_lock);
     }
