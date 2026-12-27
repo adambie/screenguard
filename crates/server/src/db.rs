@@ -2011,7 +2011,7 @@ pub async fn set_warnings(
     warnings: &[common::models::Warning],
 ) -> Result<()> {
     let mut sorted = warnings.to_vec();
-    sorted.sort_by(|a, b| b.minutes.cmp(&a.minutes));
+    sorted.sort_by_key(|w| std::cmp::Reverse(w.minutes));
     let times = sorted.iter().map(|w| w.minutes.to_string()).collect::<Vec<_>>().join(",");
     sqlx::query("UPDATE enforcement_settings SET warnings=$1, warning_thresholds=$2 WHERE profile_id=$3")
         .bind(serde_json::to_string(&sorted)?)

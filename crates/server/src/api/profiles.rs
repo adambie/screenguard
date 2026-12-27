@@ -90,7 +90,7 @@ fn validate_warnings(warnings: Vec<Warning>) -> Result<Vec<Warning>, &'static st
         }
         cleaned.push(Warning { minutes: w.minutes, enabled: w.enabled && !message.is_empty(), message });
     }
-    cleaned.sort_by(|a, b| b.minutes.cmp(&a.minutes));
+    cleaned.sort_by_key(|w| std::cmp::Reverse(w.minutes));
     if cleaned.windows(2).any(|pair| pair[0].minutes == pair[1].minutes) {
         return Err("each warning needs its own time");
     }
