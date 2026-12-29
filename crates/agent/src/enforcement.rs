@@ -159,6 +159,9 @@ fn lock_plan(passwordless: bool, signed_out_before: bool, grace_minutes: u32) ->
     LockPlan::SignOut { after: if signed_out_before { grace.min(REPEAT_SIGN_OUT) } else { grace } }
 }
 
+/// How long the sign-out warning waits for other notices of the same moment.
+const NOTICE_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Users without a password who were signed out and are not allowed again yet.
 static SIGNED_OUT: std::sync::Mutex<BTreeSet<u32>> = std::sync::Mutex::new(BTreeSet::new());
 
@@ -334,19 +337,25 @@ async fn sign_out(
 ) -> Result<bool> {
     tracing::info!("uid={uid} has no password: signing out in {}s instead of locking", after.as_secs());
     if !after.is_zero() {
-        let title = if parent_locked {
-            crate::i18n::notif_parent_lock_title(language)
-        } else {
-            crate::i18n::notif_lock_title(language)
-        };
-        crate::dbus::send_time_notice(
-            uid,
-            crate::dbus::TIME_CHANNEL,
-            title,
-            &crate::i18n::notif_sign_out_body(language, after.as_secs()),
-            crate::dbus::warning_style(0),
-        ).await;
-        tokio::time::sleep(after).await;
+        // Whatever caused this (less time, a parent's lock) announces itself now,
+        // in the same notification slot: come after it, or this warning is replaced.
+        let settle = after.min(NOTICE_SETTLE);
+        tokio::time::sleep(settle).await;
+        if lock_flow_state(uid, flow, locked_uids.lock().await.contains(&uid)) == LockFlow::Current {
+            let title = if parent_locked {
+                crate::i18n::notif_parent_lock_title(language)
+            } else {
+                crate::i18n::notif_lock_title(language)
+            };
+            crate::dbus::send_time_notice(
+                uid,
+                crate::dbus::TIME_CHANNEL,
+                title,
+                &crate::i18n::notif_sign_out_body(language, after.as_secs()),
+                crate::dbus::warning_style(0),
+            ).await;
+        }
+        tokio::time::sleep(after - settle).await;
     }
 
     let armed = locked_uids.lock().await.contains(&uid);
