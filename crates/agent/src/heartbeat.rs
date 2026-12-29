@@ -75,6 +75,7 @@ async fn next_exec(rx: &mut Option<tokio::sync::mpsc::Receiver<u32>>) -> Option<
         None => std::future::pending().await,
     }
 }
+
 async fn next_login_check(rx: &mut Option<tokio::sync::mpsc::Receiver<crate::status_dbus::LoginCheck>>) -> Option<crate::status_dbus::LoginCheck> {
     match rx {
         Some(rx) => rx.recv().await,

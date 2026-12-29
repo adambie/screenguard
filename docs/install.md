@@ -61,6 +61,7 @@ On a computer with the agent, the installer adds one line to the login screen an
 - It can only refuse when the agent says so. A stopped, broken or removed agent lets everyone in.
 - Autologin is left alone: the child gets in and is locked as before, and can't unlock.
 - Other login screens (LightDM, greetd, ...) work as before: locked after logging in.
+- A SteamOS system update drops the lines. The next ScreenGuard update (or `install.sh --update`) puts them back.
 - `--uninstall` removes the lines.
 
 A child's account **without a password** can't be held by a screen lock. ScreenGuard signs it out instead (after the grace period, and after 30 seconds if the child logs straight back in), and the web UI asks you to set a password.
