@@ -4,10 +4,11 @@
 # Everything happens in a temporary directory; nothing on the machine is touched.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+exec </dev/null
 
 # Only these functions, cut out of install.sh (sourcing the script would run it).
-for f in write_login_check add_login_check_line install_login_check remove_login_check; do
-    eval "$(sed -n "/^$f() {\$/,/^}/p" install.sh)"
+for f in write_login_check login_check_line is_login_check_wrapper write_login_check_wrapper add_login_check_line install_login_check remove_login_check; do
+    eval "$(sed -n "/^$f() {.*}\$/p;/^$f() {\$/,/^}/p" install.sh)"
     declare -F "$f" >/dev/null || { echo "$f not found in install.sh"; exit 1; }
 done
 eval "$(grep '^LOGIN_CHECK_SERVICES=' install.sh)"
@@ -44,8 +45,8 @@ rm "$T/bin/busctl"; printf '#!/bin/sh\nkill -SEGV $$\n' > "$T/bin/busctl"; chmod
 run;                                 check "crashing busctl: gets in"      "0:"  "$code:$out"
 
 # ── the PAM files ────────────────────────────────────────────────────────────
-PAM_DIR=$T/pam INSTALL_DIR=$T/inst
-mkdir "$PAM_DIR" "$INSTALL_DIR"
+PAM_DIR=$T/pam PAM_VENDOR_DIR=$T/vendor INSTALL_DIR=$T/inst
+mkdir "$PAM_DIR" "$PAM_VENDOR_DIR" "$INSTALL_DIR"
 # Ubuntu's GNOME, SteamOS's KDE, a file with only an include, and autologin
 printf '#%%PAM-1.0\nauth    requisite       pam_nologin.so\n@include common-auth\n@include common-account\n' > "$PAM_DIR/gdm-password"
 printf '#%%PAM-1.0\n\nauth       include    system-local-login\naccount    include    system-local-login\n' > "$PAM_DIR/kde"
@@ -78,7 +79,30 @@ remove_login_check >/dev/null
 check "uninstall restores every file"     ""      "$(diff -r "$T/before" "$PAM_DIR")"
 check "uninstall removes the script"      no      "$([[ -e $INSTALL_DIR/screenguard-may-login ]] && echo yes || echo no)"
 
+# ── files that only exist in /usr/lib (Plasma Login Manager) ─────────────────
 rm "$PAM_DIR"/*
+printf 'auth include system-login\n' > "$PAM_VENDOR_DIR/plasmalogin"
+printf 'auth include system-local-login\n' > "$PAM_VENDOR_DIR/kde"
+printf 'auth required pam_permit.so\n' > "$PAM_VENDOR_DIR/plasmalogin-autologin"
+printf 'auth include system-login\n' > "$PAM_VENDOR_DIR/sddm"
+printf '#%%PAM-1.0\nauth include system-login\n' > "$PAM_DIR/sddm"   # /etc wins
+cp -r "$PAM_DIR" "$T/before-vendor"
+install_login_check >/dev/null
+check "a wrapper is made"            "$line" "$(sed -n 3p "$PAM_DIR/plasmalogin")"
+check "it includes the original"     "auth      include  $PAM_VENDOR_DIR/plasmalogin" "$(sed -n 4p "$PAM_DIR/plasmalogin")"
+check "for all four steps"           4       "$(grep -c "include  $PAM_VENDOR_DIR/kde" "$PAM_DIR/kde")"
+check "an /etc file is not replaced" 0       "$(grep -c 'include  ' "$PAM_DIR/sddm")"
+check "autologin gets no wrapper"    no      "$([[ -e $PAM_DIR/plasmalogin-autologin ]] && echo yes || echo no)"
+check "the original is untouched"    "auth include system-login" "$(cat "$PAM_VENDOR_DIR/plasmalogin")"
+cp "$PAM_DIR/plasmalogin" "$T/wrapper"
+install_login_check >/dev/null
+check "updating rewrites it the same" ""     "$(diff "$T/wrapper" "$PAM_DIR/plasmalogin")"
+rm "$PAM_VENDOR_DIR/kde"; install_login_check >/dev/null
+check "original gone: wrapper goes"  no      "$([[ -e $PAM_DIR/kde ]] && echo yes || echo no)"
+remove_login_check >/dev/null
+check "uninstall removes wrappers"   ""      "$(diff -r "$T/before-vendor" "$PAM_DIR")"
+
+rm "$PAM_DIR"/* "$PAM_VENDOR_DIR"/*
 check "no login screen known: says so" "warn: No supported login screen found: a child with no time left is locked after logging in" "$(install_login_check)"
 
 [[ $failures -eq 0 ]] && echo "all passed" || { echo "$failures failed"; exit 1; }

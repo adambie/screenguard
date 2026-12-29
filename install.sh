@@ -19,7 +19,9 @@ SYSTEMD_DIR="/etc/systemd/system"
 # to work, and never an autologin file: a refused autologin leaves some systems
 # on the boot screen with no way to log in.
 PAM_DIR="/etc/pam.d"
-LOGIN_CHECK_SERVICES="gdm-password gdm-fingerprint sddm kde kde-fingerprint"
+# some systems keep their PAM files here instead (Plasma Login Manager on Arch)
+PAM_VENDOR_DIR="/usr/lib/pam.d"
+LOGIN_CHECK_SERVICES="gdm-password gdm-fingerprint sddm plasmalogin kde kde-fingerprint"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BOLD='\033[1m'; RESET='\033[0m'
@@ -145,12 +147,31 @@ exit 3
 LOGINCHECK
     chmod 755 "$1"
 }
+# The PAM line: exit code 3 is the only refusal.
+login_check_line() {
+    echo "auth requisite pam_exec.so quiet stdout /bin/sh -c [$1; test \$? -ne 3]"
+}
+# Where the system's PAM file lives in /usr/lib: a file of our own in /etc that
+# adds the check and includes the original, so package updates still count.
+is_login_check_wrapper() { grep -qs 'screenguard-may-login-wrapper' "$1"; }
+write_login_check_wrapper() {
+    local file=$1 vendor=$2 script=$3 tmp type
+    tmp=$(mktemp "${file}.XXXXXX") || return 1
+    {
+        echo "#%PAM-1.0"
+        echo "# screenguard-may-login-wrapper: made by ScreenGuard's install.sh, removed on uninstall."
+        login_check_line "$script"
+        for type in auth account password session; do
+            printf '%-9s include  %s\n' "$type" "$vendor"
+        done
+    } > "$tmp" && chmod 644 "$tmp" && mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+}
 # Puts the check first in the auth step of one PAM file, so a refused attempt
 # isn't counted as a wrong password. Not in the account step: GNOME unlocks the
 # screen whatever it says, and KDE never runs it. Replaces the file in one move.
 add_login_check_line() {
     local file=$1 script=$2 tmp line
-    line="auth requisite pam_exec.so quiet stdout /bin/sh -c [${script}; test \$? -ne 3]"
+    line=$(login_check_line "$script")
     tmp=$(mktemp "${file}.XXXXXX") || return 1
     if cp -p "$file" "$tmp" && awk -v line="$line" '
             /screenguard-may-login/ { next }
@@ -167,11 +188,23 @@ install_login_check() {
     local script="${INSTALL_DIR}/screenguard-may-login" service added=""
     write_login_check "$script" || { warn "Could not write ${script}, login screens left as they are"; return 0; }
     for service in $LOGIN_CHECK_SERVICES; do
-        [[ -f "${PAM_DIR}/${service}" && ! -L "${PAM_DIR}/${service}" ]] || continue
-        if add_login_check_line "${PAM_DIR}/${service}" "$script"; then
+        local file="${PAM_DIR}/${service}" vendor="${PAM_VENDOR_DIR}/${service}" done_ok=0
+        [[ -L $file ]] && continue
+        if [[ ! -e $file ]] || is_login_check_wrapper "$file"; then
+            if [[ -f $vendor ]]; then
+                write_login_check_wrapper "$file" "$vendor" "$script" && done_ok=1
+            else
+                # the original is gone: a file that includes it would refuse everyone
+                rm -f "$file"
+                continue
+            fi
+        else
+            add_login_check_line "$file" "$script" && done_ok=1
+        fi
+        if [[ $done_ok -eq 1 ]]; then
             added+=" ${service}"
         else
-            warn "Could not change ${PAM_DIR}/${service}, left as it is"
+            warn "Could not change ${file}, left as it is"
         fi
     done
     if [[ -n $added ]]; then
@@ -184,7 +217,10 @@ install_login_check() {
 remove_login_check() {
     local service
     for service in $LOGIN_CHECK_SERVICES; do
-        if grep -qs 'screenguard-may-login' "${PAM_DIR}/${service}"; then
+        if is_login_check_wrapper "${PAM_DIR}/${service}"; then
+            rm -f "${PAM_DIR}/${service}"
+            info "Removed ${PAM_DIR}/${service}"
+        elif grep -qs 'screenguard-may-login' "${PAM_DIR}/${service}"; then
             sed -i '/screenguard-may-login/d' "${PAM_DIR}/${service}"
             info "Removed the login check from ${PAM_DIR}/${service}"
         fi

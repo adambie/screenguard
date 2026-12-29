@@ -56,7 +56,7 @@ SteamOS keeps `/usr/local` read-only, so the programs go to `/opt/screenguard/bi
 
 ## Blocked at the login screen
 
-On a computer with the agent, the installer adds one line to the login screen and screen lock (`/etc/pam.d/`: GNOME's `gdm-password` and `gdm-fingerprint`, `sddm`, KDE's `kde` and `kde-fingerprint`, those that exist). A child with no time left, outside the allowed hours or locked by a parent can then neither log in nor unlock. GNOME and KDE's lock screen show the reason, SDDM's login screen only refuses.
+On a computer with the agent, the installer adds one line to the login screen and screen lock (`/etc/pam.d/`: GNOME's `gdm-password` and `gdm-fingerprint`, `sddm`, `plasmalogin`, KDE's `kde` and `kde-fingerprint`, those that exist; where a system keeps them only in `/usr/lib/pam.d/`, the installer creates a file in `/etc/pam.d/` that adds the line and includes the original). A child with no time left, outside the allowed hours or locked by a parent can then neither log in nor unlock. GNOME and KDE's lock screen show the reason, SDDM's login screen only refuses.
 
 - It can only refuse when the agent says so. A stopped, broken or removed agent lets everyone in.
 - Autologin is left alone: the child gets in and is locked as before, and can't unlock.
