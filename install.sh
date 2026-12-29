@@ -4,7 +4,13 @@ set -euo pipefail
 # ── config ────────────────────────────────────────────────────────────────────
 REPO="adambie/screenguard"
 RELEASES_URL="https://github.com/${REPO}/releases/latest/download"
-INSTALL_DIR="/usr/local/bin"
+DEFAULT_INSTALL_DIR="/usr/local/bin"
+# For SteamOS and other systems where /usr/local is part of a read-only image (#76).
+# Which of the two is used: choose_install_dir.
+ALT_INSTALL_DIR="/opt/screenguard/bin"
+INSTALL_DIR="$DEFAULT_INSTALL_DIR"
+# SteamOS throws away /etc on a system update, except for the files listed here.
+KEEP_LIST_DIR="/etc/atomic-update.conf.d"
 CONFIG_DIR="/etc/screenguard"
 DATA_DIR="/var/lib/screenguard"
 WEBUI_DIR="/opt/screenguard/webui"
@@ -54,6 +60,55 @@ install_dashboard() {
     pkill -f "^${INSTALL_DIR}/screenguard-dashboard( |\$)" 2>/dev/null || true
     install -m 755 "${TMP}/screenguard-dashboard" "${INSTALL_DIR}/screenguard-dashboard"
     info "Installed ${INSTALL_DIR}/screenguard-dashboard"
+}
+
+# ── install location ─────────────────────────────────────────────────────────
+is_steamos() { grep -qE '^ID="?steamos"?$' "${1:-/etc/os-release}" 2>/dev/null; }
+dir_writable() {
+    local probe
+    mkdir -p "$1" 2>/dev/null && probe=$(mktemp "$1/.sg-write-test.XXXXXX" 2>/dev/null) && rm -f "$probe"
+}
+has_screenguard() { [[ -f "$1/screenguard-agent" || -f "$1/screenguard-server" ]]; }
+# An installation stays where it is: --update, also the one the web UI starts,
+# has to find it. Only a fresh install picks the other directory.
+choose_install_dir() {
+    if has_screenguard "$DEFAULT_INSTALL_DIR"; then
+        echo "$DEFAULT_INSTALL_DIR"
+    elif has_screenguard "$ALT_INSTALL_DIR" || is_steamos || ! dir_writable "$DEFAULT_INSTALL_DIR"; then
+        echo "$ALT_INSTALL_DIR"
+    else
+        echo "$DEFAULT_INSTALL_DIR"
+    fi
+}
+# The released agent unit and tray autostart entry name /usr/local/bin. In the
+# other directory they need that path, and the unit has to wait for its mount
+# (/opt is one on SteamOS). Changes nothing for the default directory.
+adapt_to_install_dir() {
+    [[ $INSTALL_DIR != "$DEFAULT_INSTALL_DIR" ]] || return 0
+    sed -i -e "s|${DEFAULT_INSTALL_DIR}/|${INSTALL_DIR}/|g" \
+        -e "s|^\[Unit\]$|[Unit]\nRequiresMountsFor=${INSTALL_DIR}|" "$@"
+}
+# The agent as typed in a shell: /opt/screenguard/bin is not on the PATH.
+agent_cmd() {
+    if [[ $INSTALL_DIR == "$DEFAULT_INSTALL_DIR" ]]; then
+        echo "screenguard-agent"
+    else
+        echo "${INSTALL_DIR}/screenguard-agent"
+    fi
+}
+# Keeps the agent's files in /etc across SteamOS updates. Its systemd unit is
+# kept by SteamOS itself, /var/lib is copied over. Does nothing elsewhere.
+write_keep_list() {
+    [[ -d $KEEP_LIST_DIR ]] || return 0
+    {
+        echo "# Written by ScreenGuard's install.sh: kept across system updates."
+        echo "${CONFIG_DIR}/**"
+        echo "/etc/dbus-1/system.d/screenguard-dbus.conf"
+        echo "/etc/xdg/autostart/screenguard-tray.desktop"
+        # only if we took nss-resolve out of it (see below)
+        if [[ -f "${CONFIG_DIR}/.nsswitch_hosts_orig" ]]; then echo "/etc/nsswitch.conf"; fi
+    } > "${KEEP_LIST_DIR}/screenguard.conf"
+    info "Installed ${KEEP_LIST_DIR}/screenguard.conf (settings survive system updates)"
 }
 
 # Always read from /dev/tty so interactive prompts work when piped through curl.
@@ -142,10 +197,10 @@ print_pairing_code() {
         echo -e "  ${BOLD}Pairing code: ${PAIRING_CODE}${RESET}"
         echo -e "  In the web UI open Agents, click Accept on this machine and enter the code."
         echo -e "  The code is valid for 5 minutes; a new one is issued after that. Show the current one with:"
-        echo -e "    sudo screenguard-agent --show-pairing-code"
+        echo -e "    sudo $(agent_cmd) --show-pairing-code"
     else
         echo -e "  Pairing: the agent hasn't reached the server yet. Once it does, show its code with:"
-        echo -e "    sudo screenguard-agent --show-pairing-code"
+        echo -e "    sudo $(agent_cmd) --show-pairing-code"
         echo -e "  then enter it in the web UI (Agents → Accept)."
         if [[ -n $CLOUD_ACCOUNT ]]; then
             echo -e "  If no code ever appears, check that ${CLOUD_ACCOUNT} is your family's confirmed sign-up email."
@@ -197,6 +252,13 @@ case $ARCH in
     armv7l)  error "armv7 is not yet supported. Only x86_64 and aarch64 are available." ;;
     *)       error "Unsupported architecture: $ARCH" ;;
 esac
+
+INSTALL_DIR=$(choose_install_dir)
+# Say so before anything is stopped or removed (SteamOS with its read-only mode
+# switched off for the install, and on again since).
+if [[ $MODE == update || $MODE == uninstall ]] && has_screenguard "$INSTALL_DIR" && ! dir_writable "$INSTALL_DIR"; then
+    error "ScreenGuard is installed in ${INSTALL_DIR}, which is read-only now. Make it writable and run this again (SteamOS: sudo steamos-readonly disable). Nothing was changed."
+fi
 
 # ════════════════════════════════════════════════════════════════════════════
 # UNINSTALL
@@ -274,6 +336,14 @@ if [[ $MODE == uninstall ]]; then
         rm -f "/etc/dbus-1/system.d/screenguard-dbus.conf"
         info "Removed D-Bus policy /etc/dbus-1/system.d/screenguard-dbus.conf"
         systemctl reload dbus 2>/dev/null || true
+    fi
+    if [[ -f "${KEEP_LIST_DIR}/screenguard.conf" ]]; then
+        rm -f "${KEEP_LIST_DIR}/screenguard.conf"
+        info "Removed ${KEEP_LIST_DIR}/screenguard.conf"
+    fi
+    if [[ $INSTALL_DIR == "$ALT_INSTALL_DIR" ]]; then
+        # only when empty: the web UI may live next to it
+        rmdir "$ALT_INSTALL_DIR" "${ALT_INSTALL_DIR%/bin}" 2>/dev/null || true
     fi
     systemctl daemon-reload
 
@@ -358,6 +428,7 @@ if [[ $MODE == update ]]; then
         chmod +x "${TMP}/screenguard-tray"
         download "${RELEASES_URL}/screenguard-tray.desktop" "${TMP}/screenguard-tray.desktop"
         download "${RELEASES_URL}/screenguard-dbus.conf" "${TMP}/screenguard-dbus.conf"
+        adapt_to_install_dir "${TMP}/screenguard-agent.service" "${TMP}/screenguard-tray.desktop"
         download_dashboard
     fi
     if [[ $WEBUI_INSTALLED -eq 1 ]]; then
@@ -414,6 +485,7 @@ if [[ $MODE == update ]]; then
             sed -i -E 's/  +/ /g' /etc/nsswitch.conf
             info "Removed nss-resolve from /etc/nsswitch.conf (required for web filtering)"
         fi
+        write_keep_list
         if ! command -v nft &>/dev/null; then
             warn "nftables not found — web content filtering will be disabled (install nftables to enable it)"
         fi
@@ -594,6 +666,11 @@ while true; do
     esac
 done
 
+# The server's own computer is recognised by /usr/local/bin/screenguard-server.
+if [[ ${INSTALL_SERVER:-0} -eq 1 && $INSTALL_DIR != "$DEFAULT_INSTALL_DIR" ]]; then
+    error "The server can't be installed this way on SteamOS or with a read-only ${DEFAULT_INSTALL_DIR}. Run it elsewhere or in Docker (see docs/install.md) and install only the agent here."
+fi
+
 # Cloud mode is an agent-only path — it makes no sense alongside a local server.
 if [[ -n $CLOUD_ACCOUNT && ${INSTALL_SERVER:-0} -eq 1 ]]; then
     error "--cloud-account is for agent-only installs (choice 1), not a local server."
@@ -720,6 +797,9 @@ fi
 
 download "${RELEASES_URL}/screenguard-server.service" "${TMP}/screenguard-server.service"
 download "${RELEASES_URL}/screenguard-agent.service"  "${TMP}/screenguard-agent.service"
+if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
+    adapt_to_install_dir "${TMP}/screenguard-agent.service" "${TMP}/screenguard-tray.desktop"
+fi
 
 # ── install ───────────────────────────────────────────────────────────────────
 header "Installing"
@@ -783,6 +863,10 @@ EOF
 fi
 
 if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
+    if [[ $INSTALL_DIR == "$ALT_INSTALL_DIR" ]]; then
+        # 755 whatever the umask: the child's session runs the tray from here
+        install -d -m 755 "${ALT_INSTALL_DIR%/bin}" "$ALT_INSTALL_DIR"
+    fi
     cp "${TMP}/screenguard-agent" "${INSTALL_DIR}/screenguard-agent"
     info "Installed ${INSTALL_DIR}/screenguard-agent"
     cp "${TMP}/screenguard-tray" "${INSTALL_DIR}/screenguard-tray"
@@ -856,6 +940,8 @@ EOF
     fi
     "${INSTALL_DIR}/screenguard-agent" "${RESET_ARGS[@]}" >/dev/null || error "Could not set up the agent database"
     [[ -n $SERVER_URL ]] && info "The agent will pair with ${SERVER_URL}"
+
+    write_keep_list
 
     # Web content filtering requires nftables.
     if ! command -v nft &>/dev/null; then

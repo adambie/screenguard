@@ -3,6 +3,7 @@
 The [README](../README.md#getting-started) covers the basic setup: one server, one or more children's computers on the same network. This page has the other options and the configuration reference.
 
 - [Installer options](#installer-options) — update, uninstall
+- [SteamOS (Steam Deck)](#steamos-steam-deck) — experimental
 - [Updating the server](#updating-the-server) — the notice in the web UI
 - [Running the server in Docker](#running-the-server-in-docker) — SQLite or Postgres
 - [Firewall](#firewall)
@@ -43,6 +44,15 @@ curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/insta
 ```bash
 curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash -s -- --uninstall
 ```
+
+## SteamOS (Steam Deck)
+
+**Experimental.** Tested on SteamOS 3.8 in a virtual machine in Desktop Mode only, not on a Steam Deck. **Game Mode is untested**: don't expect the tray, the warnings or the screen lock to work there, and check yourself that time runs out as you expect.
+
+1. Switch to Desktop Mode, open Konsole and set a password for `sudo` with `passwd`, if there is none yet. Don't give it to the child: with it they can remove ScreenGuard.
+2. Run the installer as above and choose **Agent only**. The server can't be installed this way on SteamOS; run it on another computer or in [Docker](#running-the-server-in-docker).
+
+SteamOS keeps `/usr/local` read-only, so the programs go to `/opt/screenguard/bin` (the same on any system where `/usr/local/bin` is read-only). That folder is not on the `PATH`: show the pairing code with `sudo /opt/screenguard/bin/screenguard-agent --show-pairing-code`. The installer also adds `/etc/atomic-update.conf.d/screenguard.conf`, so SteamOS updates keep ScreenGuard's settings.
 
 ## Updating the server
 
