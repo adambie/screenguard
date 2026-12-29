@@ -21,7 +21,7 @@ SYSTEMD_DIR="/etc/systemd/system"
 PAM_DIR="/etc/pam.d"
 # some systems keep their PAM files here instead (Plasma Login Manager on Arch)
 PAM_VENDOR_DIR="/usr/lib/pam.d"
-LOGIN_CHECK_SERVICES="gdm-password gdm-fingerprint sddm plasmalogin kde kde-fingerprint"
+LOGIN_CHECK_SERVICES="gdm-password sddm plasmalogin kde"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BOLD='\033[1m'; RESET='\033[0m'
@@ -160,24 +160,34 @@ write_login_check_wrapper() {
     {
         echo "#%PAM-1.0"
         echo "# screenguard-may-login-wrapper: made by ScreenGuard's install.sh, removed on uninstall."
+        # substack: a "sufficient" module in the original can't skip the check
+        printf 'auth      substack %s\n' "$vendor"
         login_check_line "$script"
-        for type in auth account password session; do
+        for type in account password session; do
             printf '%-9s include  %s\n' "$type" "$vendor"
         done
     } > "$tmp" && chmod 644 "$tmp" && mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
 }
-# Puts the check first in the auth step of one PAM file, so a refused attempt
-# isn't counted as a wrong password. Not in the account step: GNOME unlocks the
-# screen whatever it says, and KDE never runs it. Replaces the file in one move.
+# Puts the check right after the password in one PAM file: after the included
+# stack that asks for it, else after the last auth line. Asked before the
+# password, KDE's screen lock would retry a refusal every few seconds for as long
+# as it is shown. In the auth step, not account: GNOME unlocks the screen whatever
+# that one says, and KDE never runs it. Replaces the file in one move.
 add_login_check_line() {
-    local file=$1 script=$2 tmp line
+    local file=$1 script=$2 tmp line after
     line=$(login_check_line "$script")
+    after=$(awk '
+        /screenguard-may-login/ { next }
+        { n++ }
+        /^-?auth[ \t]+(include|substack)[ \t]|^@include[ \t]+common-auth/ { stack = n }
+        /^-?auth[ \t]/ { last = n }
+        END { print stack ? stack : last }' "$file") || return 1
+    [[ -n $after ]] || return 1
     tmp=$(mktemp "${file}.XXXXXX") || return 1
-    if cp -p "$file" "$tmp" && awk -v line="$line" '
+    if cp -p "$file" "$tmp" && awk -v line="$line" -v after="$after" '
             /screenguard-may-login/ { next }
-            !done && /^(-?auth[ \t]|@include[ \t]+common-auth)/ { print line; done = 1 }
             { print }
-            END { exit !done }' "$file" > "$tmp"; then
+            ++n == after { print line }' "$file" > "$tmp"; then
         mv "$tmp" "$file"
     else
         rm -f "$tmp"
