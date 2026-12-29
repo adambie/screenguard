@@ -111,7 +111,7 @@ async fn child(hours: bool) -> Child {
     db::set_timezone(&pool, "Europe/Warsaw").await.unwrap();
     let profile = db::create_profile(&pool, "Kid").await.unwrap().id;
     let agent = db::upsert_agent_pending(&pool, "m1", "pc", "Europe/Warsaw", "").await.unwrap().id;
-    let user = LocalUser { local_uid: 1001, username: "kid".into(), display_name: "Kid".into(), can_admin: None };
+    let user = LocalUser { local_uid: 1001, username: "kid".into(), display_name: "Kid".into(), can_admin: None, has_password: None };
     db::upsert_agent_users(&pool, agent, &[user]).await.unwrap();
     let au = db::get_agent_user(&pool, agent, 1001).await.unwrap().unwrap();
     db::update_agent_user(&pool, au.id, Some(profile), Some("managed")).await.unwrap();

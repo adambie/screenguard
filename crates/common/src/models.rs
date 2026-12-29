@@ -122,6 +122,10 @@ pub struct LocalUser {
     /// install software system-wide. `None` from agents that don't check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_admin: Option<bool>,
+    /// `false` for an account without a password, which a screen lock can't
+    /// stop. `None` from agents that don't check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_password: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use common::child_usage::{refusal, AppUsageView, ChildExtra, ChildUsage, GroupUsageView, TotalUsage};
 use common::messages::{AppRequest, TimeRequest};
-use tokio::sync::mpsc;
+use common::models::EnforceAction;
+use tokio::sync::{mpsc, oneshot};
 use zbus::{interface, Connection};
 
 struct PerUid {
@@ -53,6 +54,30 @@ pub enum ChildRequest {
     App(AppRequest),
 }
 
+/// A login or unlock is being tried (#40): the loop asks the server and answers
+/// here, or drops the sender when it can't.
+pub struct LoginCheck {
+    pub uid: u32,
+    pub reply: oneshot::Sender<EnforceAction>,
+}
+
+/// How long the login screen waits for the server before the local rules decide.
+const LOGIN_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What to tell someone who may not get in now; empty if they may.
+fn login_refusal(db: &crate::db::Db, uid: u32, action: &EnforceAction) -> String {
+    if *action != EnforceAction::Lock {
+        return String::new();
+    }
+    let enforcement = db.get_cached_enforcement(uid).ok();
+    let language = enforcement.as_ref().map_or("en", |e| e.language.as_str());
+    if enforcement.as_ref().is_some_and(|e| e.parent_locked_now()) {
+        crate::i18n::login_refused_parent_lock(language).to_string()
+    } else {
+        crate::i18n::login_refused_no_time(language).to_string()
+    }
+}
+
 struct Shared {
     per_uid: HashMap<u32, PerUid>,
     server_url: String,
@@ -63,6 +88,7 @@ struct AgentIface {
     db: Arc<Mutex<crate::db::Db>>,
     /// The children's requests on their way to the server.
     requests: mpsc::Sender<ChildRequest>,
+    login_checks: mpsc::Sender<LoginCheck>,
     last_request: Mutex<HashMap<u32, std::time::Instant>>,
     last_app_request: Mutex<HashMap<u32, std::time::Instant>>,
 }
@@ -181,6 +207,41 @@ impl AgentIface {
         serde_json::to_string(&child_usage(s.per_uid.get(&uid))).map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
     }
 
+    /// For the login screen and screen lock (#40): empty if `uid` may get in,
+    /// else why not, in their language. Only root and the user may ask. Whoever
+    /// can't get an answer must let the user in.
+    async fn may_login(
+        &self,
+        #[zbus(header)] hdr: zbus::message::Header<'_>,
+        #[zbus(connection)] conn: &Connection,
+        uid: u32,
+    ) -> zbus::fdo::Result<String> {
+        let caller = caller_uid(&hdr, conn).await?;
+        if caller != 0 && caller != uid {
+            return Err(zbus::fdo::Error::AccessDenied("only root or the user".into()));
+        }
+        let managed = self.db.lock().await.get_managed_uids().is_ok_and(|uids| uids.contains(&uid));
+        if !managed {
+            return Ok(String::new());
+        }
+        let (reply, answer) = oneshot::channel();
+        let fresh = match self.login_checks.try_send(LoginCheck { uid, reply }) {
+            Ok(()) => tokio::time::timeout(LOGIN_ANSWER_WAIT, answer).await.ok().and_then(Result::ok),
+            Err(_) => None,
+        };
+        let action = match fresh {
+            Some(action) => action,
+            None => crate::enforcement::evaluate_enforcement(uid, &self.db, false)
+                .await
+                .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?,
+        };
+        let message = login_refusal(&*self.db.lock().await, uid, &action);
+        if !message.is_empty() {
+            tracing::info!("uid={uid}: login or unlock refused (#40)");
+        }
+        Ok(message)
+    }
+
     /// Asks a parent for `minutes` more, on the computer (`group_id` empty) or
     /// for one app group. The answer shows up in `Extra` and as a notification.
     async fn request_time(
@@ -275,9 +336,15 @@ pub struct Handle {
     shared: Arc<Mutex<Shared>>,
     _conn: Connection,
     requests: std::sync::Mutex<Option<mpsc::Receiver<ChildRequest>>>,
+    login_checks: std::sync::Mutex<Option<mpsc::Receiver<LoginCheck>>>,
 }
 
 impl Handle {
+    /// Login checks, for the loop that talks to the server.
+    pub fn take_login_checks(&self) -> Option<mpsc::Receiver<LoginCheck>> {
+        self.login_checks.lock().expect("not poisoned").take()
+    }
+
     /// The children's requests, for the one loop that sends them.
     pub fn take_requests(&self) -> Option<mpsc::Receiver<ChildRequest>> {
         self.requests.lock().expect("not poisoned").take()
@@ -340,15 +407,35 @@ pub async fn start(server_url: String, db: Arc<Mutex<crate::db::Db>>) -> Result<
     let conn = Connection::system().await?;
     conn.request_name("org.screenguard.Agent").await?;
     let (requests, receiver) = mpsc::channel(16);
-    let iface = AgentIface { shared: shared.clone(), db, requests, last_request: Default::default(), last_app_request: Default::default() };
+    let (login_checks, check_receiver) = mpsc::channel(16);
+    let iface = AgentIface { shared: shared.clone(), db, requests, login_checks, last_request: Default::default(), last_app_request: Default::default() };
     conn.object_server().at("/org/screenguard/Agent", iface).await?;
 
-    Ok(Handle { shared, _conn: conn, requests: std::sync::Mutex::new(Some(receiver)) })
+    Ok(Handle {
+        shared,
+        _conn: conn,
+        requests: std::sync::Mutex::new(Some(receiver)),
+        login_checks: std::sync::Mutex::new(Some(check_receiver)),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_login_says_why_and_an_allowed_one_says_nothing() {
+        let db = crate::db::Db::open(Some(":memory:")).unwrap();
+        let mut cfg = crate::enforcement::test_config(1001);
+        cfg.language = "pl".into();
+        db.apply_config_push(&[cfg.clone()]).unwrap();
+        assert_eq!(login_refusal(&db, 1001, &EnforceAction::Allow), "");
+        assert_eq!(login_refusal(&db, 1001, &EnforceAction::Warn), "");
+        assert_eq!(login_refusal(&db, 1001, &EnforceAction::Lock), crate::i18n::login_refused_no_time("pl"));
+        cfg.parent_lock = Some(common::models::ParentLock { until: None });
+        db.apply_config_push(&[cfg]).unwrap();
+        assert_eq!(login_refusal(&db, 1001, &EnforceAction::Lock), crate::i18n::login_refused_parent_lock("pl"));
+    }
 
     #[test]
     fn a_request_needs_a_managed_child_online_and_nothing_waiting() {

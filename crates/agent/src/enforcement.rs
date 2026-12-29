@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::{Datelike, Local, NaiveTime};
 use common::models::EnforceAction;
 use common::windows::{local_timestamp, TimeSpan};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -137,6 +137,50 @@ fn should_warn_before_lock(grace_minutes: u32) -> bool {
     grace_minutes > 0
 }
 
+/// What locking a user comes to.
+#[derive(Debug, PartialEq)]
+enum LockPlan {
+    Lock,
+    /// No password: a locked screen opens with one click, or (GNOME) never
+    /// locks at all, so the session is ended after this long instead. A
+    /// parent's lock and "keep apps running" can't be honoured either.
+    SignOut { after: std::time::Duration },
+}
+
+/// How long a user without a password gets when they log straight back in
+/// after being signed out: they had the full grace period already.
+const REPEAT_SIGN_OUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn lock_plan(passwordless: bool, signed_out_before: bool, grace_minutes: u32) -> LockPlan {
+    if !passwordless {
+        return LockPlan::Lock;
+    }
+    let grace = std::time::Duration::from_secs(grace_minutes as u64 * 60);
+    LockPlan::SignOut { after: if signed_out_before { grace.min(REPEAT_SIGN_OUT) } else { grace } }
+}
+
+/// Users without a password who were signed out and are not allowed again yet.
+static SIGNED_OUT: std::sync::Mutex<BTreeSet<u32>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// The user may use the computer again: the next sign-out gets the full grace period.
+pub fn forget_sign_out(uid: u32) {
+    SIGNED_OUT.lock().expect("not poisoned").remove(&uid);
+}
+
+/// Locks the sessions again, for someone who got past the lock screen. Not for
+/// a user without a password: they are on their way to being signed out, and
+/// need the screen to save their work.
+pub async fn relock(uid: u32, db: &Arc<Mutex<Db>>) -> Result<()> {
+    if crate::users::is_passwordless(uid) {
+        return Ok(());
+    }
+    let session_ids = db.lock().await.get_all_session_ids(uid)?;
+    if !session_ids.is_empty() {
+        crate::dbus::lock_sessions(&session_ids).await?;
+    }
+    Ok(())
+}
+
 /// Execute a lock for a UID, preserving or terminating the session according to cached config.
 ///
 /// The latest lock flow started for each user. A lifted lock leaves its grace timer
@@ -196,6 +240,11 @@ pub async fn execute_lock(
 
     if session_ids.is_empty() {
         return Ok(true);
+    }
+
+    let signed_out_before = SIGNED_OUT.lock().expect("not poisoned").contains(&uid);
+    if let LockPlan::SignOut { after } = lock_plan(crate::users::is_passwordless(uid), signed_out_before, grace_minutes) {
+        return sign_out(uid, db, locked_uids, flow, after, &language, parent_locked).await;
     }
 
     // Final warning before the screen locks.
@@ -273,6 +322,51 @@ pub async fn execute_lock(
     Ok(true)
 }
 
+/// `execute_lock` for a user without a password: say so, wait, end the sessions.
+async fn sign_out(
+    uid: u32,
+    db: &Arc<Mutex<Db>>,
+    locked_uids: &Arc<Mutex<HashSet<u32>>>,
+    flow: u64,
+    after: std::time::Duration,
+    language: &str,
+    parent_locked: bool,
+) -> Result<bool> {
+    tracing::info!("uid={uid} has no password: signing out in {}s instead of locking", after.as_secs());
+    if !after.is_zero() {
+        let title = if parent_locked {
+            crate::i18n::notif_parent_lock_title(language)
+        } else {
+            crate::i18n::notif_lock_title(language)
+        };
+        crate::dbus::send_time_notice(
+            uid,
+            crate::dbus::TIME_CHANNEL,
+            title,
+            &crate::i18n::notif_sign_out_body(language, after.as_secs()),
+            crate::dbus::warning_style(0),
+        ).await;
+        tokio::time::sleep(after).await;
+    }
+
+    let armed = locked_uids.lock().await.contains(&uid);
+    match lock_flow_state(uid, flow, armed) {
+        LockFlow::Superseded => return Ok(false),
+        LockFlow::Lifted => {
+            tracing::info!("uid={uid}: enforcement was lifted in the meantime — not signing out");
+            return Ok(true);
+        }
+        LockFlow::Current => {}
+    }
+
+    let sessions = db.lock().await.get_all_session_ids(uid)?;
+    if !sessions.is_empty() {
+        crate::dbus::terminate_sessions(&sessions).await?;
+        SIGNED_OUT.lock().expect("not poisoned").insert(uid);
+    }
+    Ok(true)
+}
+
 /// A managed child with no limits of any kind, for tests.
 #[cfg(test)]
 pub(crate) fn test_config(uid: u32) -> common::models::UserConfig {
@@ -343,7 +437,20 @@ mod parent_lock_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{lock_behavior, lock_flow_state, should_warn_before_lock, start_lock_flow, LockBehavior, LockFlow};
+    use super::{lock_behavior, lock_flow_state, lock_plan, should_warn_before_lock, start_lock_flow, LockBehavior, LockFlow, LockPlan};
+    use std::time::Duration;
+
+    // #40: a lock screen stops nobody who has no password.
+    #[test]
+    fn a_passwordless_user_is_signed_out_and_sooner_the_second_time() {
+        assert_eq!(lock_plan(false, false, 5), LockPlan::Lock);
+        assert_eq!(lock_plan(false, true, 5), LockPlan::Lock);
+        assert_eq!(lock_plan(true, false, 5), LockPlan::SignOut { after: Duration::from_secs(300) });
+        assert_eq!(lock_plan(true, true, 5), LockPlan::SignOut { after: Duration::from_secs(30) });
+        // "immediate logout" stays immediate
+        assert_eq!(lock_plan(true, false, 0), LockPlan::SignOut { after: Duration::ZERO });
+        assert_eq!(lock_plan(true, true, 0), LockPlan::SignOut { after: Duration::ZERO });
+    }
 
     // Time runs out, the parent gives a few minutes, they run out too: the first
     // lock's timer must not cut the second grace period short.
@@ -397,6 +504,7 @@ pub async fn handle_midnight(
         let db = db.lock().await;
         db.get_managed_uids()?
     };
+    SIGNED_OUT.lock().expect("not poisoned").clear();
 
     for uid in &uids {
         let db_guard = db.lock().await;

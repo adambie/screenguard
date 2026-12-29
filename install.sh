@@ -15,6 +15,11 @@ CONFIG_DIR="/etc/screenguard"
 DATA_DIR="/var/lib/screenguard"
 WEBUI_DIR="/opt/screenguard/webui"
 SYSTEMD_DIR="/etc/systemd/system"
+# Login screens and screen locks that ask the agent first (#40). Only ones tested
+# to work, and never an autologin file: a refused autologin leaves some systems
+# on the boot screen with no way to log in.
+PAM_DIR="/etc/pam.d"
+LOGIN_CHECK_SERVICES="gdm-password gdm-fingerprint sddm kde kde-fingerprint"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BOLD='\033[1m'; RESET='\033[0m'
@@ -109,6 +114,82 @@ write_keep_list() {
         if [[ -f "${CONFIG_DIR}/.nsswitch_hosts_orig" ]]; then echo "/etc/nsswitch.conf"; fi
     } > "${KEEP_LIST_DIR}/screenguard.conf"
     info "Installed ${KEEP_LIST_DIR}/screenguard.conf (settings survive system updates)"
+}
+
+# ── refusing a blocked child at login (#40) ──────────────────────────────────
+# The script the login screen runs. It can only say no with exit code 3, and the
+# PAM line refuses on nothing else: a missing or broken script lets everyone in.
+write_login_check() {
+    cat > "$1" <<'LOGINCHECK'
+#!/bin/sh
+# ScreenGuard: asks the agent whether PAM_USER may log in or unlock right now.
+# Installed by install.sh and run by PAM. Exit 3 means no. Anything else, this
+# script failing included, lets the user in.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[ -n "${PAM_USER:-}" ] || exit 0
+uid=$(id -u -- "$PAM_USER" 2>/dev/null) || exit 0
+# the answer is the reason for refusing, empty if the user may get in
+answer=$(timeout 5 busctl --system --timeout=4 --json=short call org.screenguard.Agent \
+    /org/screenguard/Agent org.screenguard.Agent1 MayLogin u "$uid" 2>/dev/null) || exit 0
+case $answer in
+    '{"type":"s","data":["'*'"]}') ;;
+    *) exit 0 ;;
+esac
+message=${answer#'{"type":"s","data":["'}
+message=${message%'"]}'}
+[ -n "$message" ] || exit 0
+printf '%s\n' "$message"
+# GNOME's login screen drops the message if the refusal follows at once
+case ${PAM_SERVICE:-} in gdm*) sleep 3 ;; esac
+exit 3
+LOGINCHECK
+    chmod 755 "$1"
+}
+# Puts the check first in the auth step of one PAM file, so a refused attempt
+# isn't counted as a wrong password. Not in the account step: GNOME unlocks the
+# screen whatever it says, and KDE never runs it. Replaces the file in one move.
+add_login_check_line() {
+    local file=$1 script=$2 tmp line
+    line="auth requisite pam_exec.so quiet stdout /bin/sh -c [${script}; test \$? -ne 3]"
+    tmp=$(mktemp "${file}.XXXXXX") || return 1
+    if cp -p "$file" "$tmp" && awk -v line="$line" '
+            /screenguard-may-login/ { next }
+            !done && /^(-?auth[ \t]|@include[ \t]+common-auth)/ { print line; done = 1 }
+            { print }
+            END { exit !done }' "$file" > "$tmp"; then
+        mv "$tmp" "$file"
+    else
+        rm -f "$tmp"
+        return 1
+    fi
+}
+install_login_check() {
+    local script="${INSTALL_DIR}/screenguard-may-login" service added=""
+    write_login_check "$script" || { warn "Could not write ${script}, login screens left as they are"; return 0; }
+    for service in $LOGIN_CHECK_SERVICES; do
+        [[ -f "${PAM_DIR}/${service}" && ! -L "${PAM_DIR}/${service}" ]] || continue
+        if add_login_check_line "${PAM_DIR}/${service}" "$script"; then
+            added+=" ${service}"
+        else
+            warn "Could not change ${PAM_DIR}/${service}, left as it is"
+        fi
+    done
+    if [[ -n $added ]]; then
+        info "A child with no time left is now refused at:${added}"
+    else
+        warn "No supported login screen found: a child with no time left is locked after logging in"
+    fi
+}
+# The lines first, then the script they run.
+remove_login_check() {
+    local service
+    for service in $LOGIN_CHECK_SERVICES; do
+        if grep -qs 'screenguard-may-login' "${PAM_DIR}/${service}"; then
+            sed -i '/screenguard-may-login/d' "${PAM_DIR}/${service}"
+            info "Removed the login check from ${PAM_DIR}/${service}"
+        fi
+    done
+    rm -f "${INSTALL_DIR}/screenguard-may-login"
 }
 
 # Always read from /dev/tty so interactive prompts work when piped through curl.
@@ -312,6 +393,9 @@ if [[ $MODE == uninstall ]]; then
     done
 
     header "Removing files"
+    if [[ $AGENT_INSTALLED -eq 1 ]]; then
+        remove_login_check
+    fi
     for bin in screenguard-server screenguard-agent screenguard-agent.prev screenguard-tray screenguard-dashboard; do
         if [[ -f "${INSTALL_DIR}/${bin}" ]]; then
             rm -f "${INSTALL_DIR}/${bin}"
@@ -478,6 +562,7 @@ if [[ $MODE == update ]]; then
         systemctl reload dbus 2>/dev/null || true
         info "Updated screenguard-tray"
         install_dashboard
+        install_login_check
         if grep -qE '^hosts:.*( resolve | resolve$)' /etc/nsswitch.conf; then
             mkdir -p "${CONFIG_DIR}"
             grep '^hosts:' /etc/nsswitch.conf > "${CONFIG_DIR}/.nsswitch_hosts_orig"
@@ -879,6 +964,7 @@ if [[ ${INSTALL_AGENT:-0} -eq 1 ]]; then
     cp "${TMP}/screenguard-dbus.conf" "/etc/dbus-1/system.d/screenguard-dbus.conf"
     systemctl reload dbus 2>/dev/null || true
     info "Installed D-Bus policy /etc/dbus-1/system.d/screenguard-dbus.conf"
+    install_login_check
 
     # Remove the nss-resolve module from /etc/nsswitch.conf so that
     # getaddrinfo() sends UDP DNS packets (interceptable by nftables per-UID

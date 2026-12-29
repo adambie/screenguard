@@ -211,3 +211,17 @@ def test_every_language_has_the_same_texts():
     assert new
     for lang, have in keys.items():
         assert new <= have, lang
+
+
+@pytest.mark.parametrize("has_password, warns", [(False, True), (True, False), (None, False)])
+def test_profile_warns_about_a_child_without_a_password(client, monkeypatch, has_password, warns):
+    user = {"agent_id": "a1", "local_username": "zuzia", "can_admin": False, "has_password": has_password}
+    profile = {"profile": {"id": "p1", "display_name": "Zuzia", "language": "en"}, "agent_users": [user]}
+    replies = {
+        ("GET", "/profiles/p1"): FakeResponse(200, profile),
+        ("GET", "/agents"): FakeResponse(200, {"agents": [{"id": "a1", "hostname": "laptop", "display_name": "laptop"}]}),
+    }
+    monkeypatch.setattr(webui, "api", lambda method, path, **kwargs: replies.get((method, path), FakeResponse(404)))
+    html = page(client, "/profiles/p1")
+    assert ("zuzia@laptop has no password." in html) is warns
+    assert ("sudo passwd zuzia" in html) is warns

@@ -289,6 +289,8 @@
 
   "profile.admin_warning_title": "{account} może instalować oprogramowanie jako administrator.",
   "profile.admin_warning_body": "Konto należy do grupy administratorów (wheel/sudo) lub ma własną regułę sudo, więc może instalować aplikacje bez pytania i omijać limity. Wykonaj na tym komputerze (i usuń ewentualną własną regułę w /etc/sudoers.d):",
+  "profile.no_password_title": "Konto {account} nie ma hasła.",
+  "profile.no_password_body": "Blokada ekranu go nie zatrzyma, więc ScreenGuard zamiast blokować wylogowuje to konto i niezapisana praca może przepaść. Ustaw hasło na tym komputerze:",
 
   "flash.approval_on": "Nowe aplikacje będą blokowane. Już używane pozostają bez zmian.",
   "flash.approval_off": "Nowe aplikacje nie są już blokowane.",

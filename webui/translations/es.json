@@ -289,6 +289,8 @@
 
   "profile.admin_warning_title": "{account} puede instalar software como administrador.",
   "profile.admin_warning_body": "Está en un grupo de administradores (wheel/sudo) o tiene su propia regla sudo, así que puede instalar apps sin preguntar y saltarse los límites. Ejecuta en ese equipo (y quita cualquier regla propia en /etc/sudoers.d):",
+  "profile.no_password_title": "{account} no tiene contraseña.",
+  "profile.no_password_body": "El bloqueo de pantalla no puede detener esta cuenta, así que ScreenGuard cierra su sesión y se puede perder el trabajo sin guardar. Pon una contraseña en ese ordenador:",
 
   "flash.approval_on": "Las apps nuevas se bloquearán. Las ya usadas siguen igual.",
   "flash.approval_off": "Las apps nuevas ya no se bloquean.",

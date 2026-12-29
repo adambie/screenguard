@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub type DbPool = sqlx::AnyPool;
 
-const CURRENT_VERSION: i32 = 21;
+const CURRENT_VERSION: i32 = 22;
 
 // ── open / schema ─────────────────────────────────────────────────────────────
 
@@ -172,6 +172,7 @@ async fn create_tables(pool: &DbPool) -> Result<()> {
             first_seen_at    INTEGER NOT NULL,
             last_reported_at INTEGER NOT NULL,
             can_admin        INTEGER,
+            has_password     INTEGER,
             UNIQUE(agent_id, local_uid)
         )",
         "CREATE TABLE IF NOT EXISTS schedules (
@@ -448,6 +449,7 @@ async fn run_migrations(pool: &DbPool, is_sqlite: bool) -> Result<()> {
     if v < 19 { apply_v19(pool).await?; v = 19; set_schema_version(pool, v).await?; }
     if v < 20 { apply_v20(pool).await?; v = 20; set_schema_version(pool, v).await?; }
     if v < 21 { apply_v21(pool).await?; v = 21; set_schema_version(pool, v).await?; }
+    if v < 22 { apply_v22(pool).await?; v = 22; set_schema_version(pool, v).await?; }
 
     Ok(())
 }
@@ -817,6 +819,16 @@ pub(crate) async fn apply_v21(pool: &DbPool) -> Result<()> {
     Ok(())
 }
 
+// Migration 22 (#40): whether a computer account has a password.
+pub(crate) async fn apply_v22(pool: &DbPool) -> Result<()> {
+    // create_tables already has the column on databases that never had agent_users
+    if sqlx::query("SELECT has_password FROM agent_users LIMIT 0").execute(pool).await.is_err() {
+        sqlx::query("ALTER TABLE agent_users ADD COLUMN has_password INTEGER").execute(pool).await?;
+    }
+    tracing::info!("DB migration v22 applied (accounts without a password)");
+    Ok(())
+}
+
 // ── models ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -879,6 +891,8 @@ pub struct AgentUser {
     pub last_reported_at: i64,
     /// Can become administrator on that computer; `None` = unknown (older agent).
     pub can_admin: Option<bool>,
+    /// `Some(false)`: no password, so a screen lock can't stop this account.
+    pub has_password: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1430,7 +1444,7 @@ pub async fn upsert_agent_users(
             sqlx::query(
                 "UPDATE agent_users SET local_username=$1, display_name=$2, last_reported_at=$3,
                  status=CASE WHEN status='deleted' THEN 'unmanaged' ELSE status END,
-                 can_admin=$6
+                 can_admin=$6, has_password=$7
                  WHERE agent_id=$4 AND local_uid=$5",
             )
             .bind(&u.username)
@@ -1439,13 +1453,14 @@ pub async fn upsert_agent_users(
             .bind(agent_id.to_string())
             .bind(u.local_uid as i64)
             .bind(u.can_admin.map(|v| v as i32))
+            .bind(u.has_password.map(|v| v as i32))
             .execute(pool)
             .await?;
         } else {
             sqlx::query(
                 "INSERT INTO agent_users
-                 (id,agent_id,local_uid,local_username,display_name,status,first_seen_at,last_reported_at,can_admin)
-                 VALUES ($1,$2,$3,$4,$5,'unmanaged',$6,$6,$7)",
+                 (id,agent_id,local_uid,local_username,display_name,status,first_seen_at,last_reported_at,can_admin,has_password)
+                 VALUES ($1,$2,$3,$4,$5,'unmanaged',$6,$6,$7,$8)",
             )
             .bind(Uuid::new_v4().to_string())
             .bind(agent_id.to_string())
@@ -1454,6 +1469,7 @@ pub async fn upsert_agent_users(
             .bind(&u.display_name)
             .bind(now)
             .bind(u.can_admin.map(|v| v as i32))
+            .bind(u.has_password.map(|v| v as i32))
             .execute(pool)
             .await?;
         }
@@ -1481,7 +1497,7 @@ pub async fn mark_agent_users_deleted(
 pub async fn list_agent_users(pool: &DbPool, agent_id: Uuid) -> Result<Vec<AgentUser>> {
     let rows = sqlx::query(
         "SELECT id,agent_id,profile_id,local_uid,local_username,display_name,status,
-                first_seen_at,last_reported_at,can_admin
+                first_seen_at,last_reported_at,can_admin,has_password
          FROM agent_users WHERE agent_id=$1 AND status!='deleted' ORDER BY local_uid",
     )
     .bind(agent_id.to_string())
@@ -1493,7 +1509,7 @@ pub async fn list_agent_users(pool: &DbPool, agent_id: Uuid) -> Result<Vec<Agent
 pub async fn get_agent_user_by_id(pool: &DbPool, id: Uuid) -> Result<Option<AgentUser>> {
     let row = sqlx::query(
         "SELECT id,agent_id,profile_id,local_uid,local_username,display_name,status,
-                first_seen_at,last_reported_at,can_admin
+                first_seen_at,last_reported_at,can_admin,has_password
          FROM agent_users WHERE id=$1",
     )
     .bind(id.to_string())
@@ -1509,7 +1525,7 @@ pub async fn get_agent_user(
 ) -> Result<Option<AgentUser>> {
     let row = sqlx::query(
         "SELECT id,agent_id,profile_id,local_uid,local_username,display_name,status,
-                first_seen_at,last_reported_at,can_admin
+                first_seen_at,last_reported_at,can_admin,has_password
          FROM agent_users WHERE agent_id=$1 AND local_uid=$2",
     )
     .bind(agent_id.to_string())
@@ -1544,7 +1560,7 @@ pub async fn get_agent_users_for_profile(
 ) -> Result<Vec<AgentUser>> {
     let rows = sqlx::query(
         "SELECT id,agent_id,profile_id,local_uid,local_username,display_name,status,
-                first_seen_at,last_reported_at,can_admin
+                first_seen_at,last_reported_at,can_admin,has_password
          FROM agent_users WHERE profile_id=$1 AND status='managed'",
     )
     .bind(profile_id.to_string())
@@ -1569,6 +1585,7 @@ fn row_to_agent_user(r: sqlx::any::AnyRow) -> AgentUser {
         first_seen_at: r.get("first_seen_at"),
         last_reported_at: r.get("last_reported_at"),
         can_admin: r.get::<Option<i32>, _>("can_admin").map(|v| v != 0),
+        has_password: r.get::<Option<i32>, _>("has_password").map(|v| v != 0),
     }
 }
 
@@ -2447,7 +2464,7 @@ mod tests {
             &[LocalUser {
                 local_uid: 1000,
                 username: "test".to_string(),
-                display_name: "Test User".to_string(), can_admin: None
+                display_name: "Test User".to_string(), can_admin: None, has_password: None
             }],
         )
         .await
@@ -2567,7 +2584,7 @@ mod tests {
             &[LocalUser {
                 local_uid: 1000,
                 username: "test".to_string(),
-                display_name: "Test User".to_string(), can_admin: None
+                display_name: "Test User".to_string(), can_admin: None, has_password: None
             }],
         )
         .await
@@ -2600,7 +2617,7 @@ mod tests {
             &[LocalUser {
                 local_uid: 1000,
                 username: "test".to_string(),
-                display_name: "Test User".to_string(), can_admin: None
+                display_name: "Test User".to_string(), can_admin: None, has_password: None
             }],
         )
         .await
@@ -3064,11 +3081,27 @@ mod tests {
         sqlx::query("ALTER TABLE agent_users DROP COLUMN can_admin").execute(&pool).await.unwrap();
         set_schema_version(&pool, 14).await.unwrap();
         run_migrations(&pool, true).await.unwrap();
-        let u = |admin| LocalUser { local_uid: 1001, username: "kid".into(), display_name: "Kid".into(), can_admin: admin };
+        let u = |admin| LocalUser { local_uid: 1001, username: "kid".into(), display_name: "Kid".into(), can_admin: admin, has_password: None };
         upsert_agent_users(&pool, agent, &[u(Some(true))]).await.unwrap();
         assert_eq!(get_agent_user(&pool, agent, 1001).await.unwrap().unwrap().can_admin, Some(true));
         upsert_agent_users(&pool, agent, &[u(None)]).await.unwrap(); // older agent: unknown
         assert_eq!(get_agent_user(&pool, agent, 1001).await.unwrap().unwrap().can_admin, None);
+    }
+
+    #[tokio::test]
+    async fn migration_v22_adds_has_password_and_stores_it() {
+        let pool = test_pool().await;
+        let agent = paired_agent(&pool, "h", true).await;
+        sqlx::query("ALTER TABLE agent_users DROP COLUMN has_password").execute(&pool).await.unwrap();
+        set_schema_version(&pool, 21).await.unwrap();
+        run_migrations(&pool, true).await.unwrap();
+        let u = |pw| LocalUser { local_uid: 1001, username: "kid".into(), display_name: "Kid".into(), can_admin: None, has_password: pw };
+        for stored in [Some(false), Some(true), None] {
+            // None: an older agent, which doesn't check
+            upsert_agent_users(&pool, agent, &[u(stored)]).await.unwrap();
+            assert_eq!(get_agent_user(&pool, agent, 1001).await.unwrap().unwrap().has_password, stored);
+        }
+        apply_v22(&pool).await.unwrap(); // can run again
     }
 
     #[tokio::test]

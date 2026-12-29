@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::db::{AgentMode, Db};
 use crate::dbus::{SessionEvent, SessionUsageState, uid_counts_usage};
-use crate::enforcement::{evaluate_enforcement, execute_lock, handle_midnight};
+use crate::enforcement::{evaluate_enforcement, execute_lock, forget_sign_out, handle_midnight, relock};
 
 /// The installer run by a remote update (`update_agent`, from the Update button or
 /// auto-update). It replaces the agent and tray, and puts the previous agent back
@@ -75,6 +75,13 @@ async fn next_exec(rx: &mut Option<tokio::sync::mpsc::Receiver<u32>>) -> Option<
         None => std::future::pending().await,
     }
 }
+async fn next_login_check(rx: &mut Option<tokio::sync::mpsc::Receiver<crate::status_dbus::LoginCheck>>) -> Option<crate::status_dbus::LoginCheck> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn next_request(rx: &mut Option<tokio::sync::mpsc::Receiver<crate::status_dbus::ChildRequest>>) -> Option<crate::status_dbus::ChildRequest> {
     match rx {
         Some(rx) => rx.recv().await,
@@ -176,6 +183,8 @@ pub struct HeartbeatLoop {
     /// App-closed notices, shown one at a time per child (see `app_notices`).
     app_notice_tx: tokio::sync::mpsc::UnboundedSender<AppNotice>,
     app_notice_rx: Option<tokio::sync::mpsc::UnboundedReceiver<AppNotice>>,
+    /// Login checks (#40) waiting for the server's answer about that user.
+    pending_logins: HashMap<u32, Vec<tokio::sync::oneshot::Sender<EnforceAction>>>,
 }
 
 impl HeartbeatLoop {
@@ -226,6 +235,7 @@ impl HeartbeatLoop {
             window_seen: HashMap::new(),
             app_notice_tx,
             app_notice_rx: Some(app_notice_rx),
+            pending_logins: HashMap::new(),
         }
     }
 
@@ -256,6 +266,7 @@ impl HeartbeatLoop {
         // a managed child started a program: one quick pass shortly after
         let mut exec_rx = if self.app_tracker.is_some() { crate::exec_watch::start() } else { None };
         let mut request_rx = self.status_handle.as_ref().and_then(|h| h.take_requests());
+        let mut login_rx = self.status_handle.as_ref().and_then(|h| h.take_login_checks());
         if let Some(rx) = self.app_notice_rx.take() {
             tokio::spawn(app_notices(rx));
         }
@@ -343,6 +354,15 @@ impl HeartbeatLoop {
                         quick_at = Some(tokio::time::Instant::now() + WINDOW_CHECK_EVERY);
                     }
                 }
+
+                check = next_login_check(&mut login_rx) => match check {
+                    Some(check) => {
+                        if let Err(e) = self.ask_about_login(check).await {
+                            tracing::warn!("Login check: asking the server failed: {e}");
+                        }
+                    }
+                    None => login_rx = None,
+                },
 
                 request = next_request(&mut request_rx) => match request {
                     Some(crate::status_dbus::ChildRequest::Time(request)) => {
@@ -940,6 +960,11 @@ impl HeartbeatLoop {
                 }
             }
             ServerMessage::RemainingUpdate(update) => {
+                for entry in &update.users {
+                    for reply in self.pending_logins.remove(&entry.local_uid).unwrap_or_default() {
+                        let _ = reply.send(entry.enforce.clone());
+                    }
+                }
                 {
                     let db = self.db.lock().await;
                     let today = Local::now().date_naive().to_string();
@@ -1036,18 +1061,14 @@ impl HeartbeatLoop {
                             tracing::info!("Re-locking uid={uid}: session remains active while blocked");
                             let db = self.db.clone();
                             tokio::spawn(async move {
-                                let session_ids = db.lock().await
-                                    .get_all_session_ids(uid)
-                                    .unwrap_or_default();
-                                if !session_ids.is_empty() {
-                                    if let Err(e) = crate::dbus::lock_sessions(&session_ids).await {
-                                        tracing::warn!("Re-lock failed for uid={uid}: {e}");
-                                    }
+                                if let Err(e) = relock(uid, &db).await {
+                                    tracing::warn!("Re-lock failed for uid={uid}: {e}");
                                 }
                             });
                         }
                     } else {
                         // Warn or Allow: if we locked this uid earlier, unlock the screen now.
+                        forget_sign_out(entry.local_uid);
                         self.restart_lock.get_mut().expect("not poisoned").remove(&entry.local_uid);
                         if self.locked_uids.lock().await.remove(&entry.local_uid) {
                             let uid = entry.local_uid;
@@ -1069,7 +1090,12 @@ impl HeartbeatLoop {
                             let uid = entry.local_uid;
                             let remaining = entry.remaining_minutes;
                             tracing::warn!("uid={uid} has {remaining} minutes remaining");
-                            self.fire_threshold_notifications(uid, remaining).await;
+                            // nobody to tell before they are logged in (a login
+                            // check, #40); telling no one would use the warning up
+                            let logged_in = self.db.lock().await.get_all_session_ids(uid).is_ok_and(|s| !s.is_empty());
+                            if logged_in {
+                                self.fire_threshold_notifications(uid, remaining).await;
+                            }
                         } else {
                             // Allow — clear notified set so thresholds re-arm if time is added later.
                             self.notified_thresholds.remove(&entry.local_uid);
@@ -1100,13 +1126,8 @@ impl HeartbeatLoop {
                     tracing::info!("Re-locking uid={uid}: lock_now while grace/preserve already armed");
                     let db = self.db.clone();
                     tokio::spawn(async move {
-                        let session_ids = db.lock().await
-                            .get_all_session_ids(uid)
-                            .unwrap_or_default();
-                        if !session_ids.is_empty() {
-                            if let Err(e) = crate::dbus::lock_sessions(&session_ids).await {
-                                tracing::warn!("Re-lock for lock_now failed for uid={uid}: {e}");
-                            }
+                        if let Err(e) = relock(uid, &db).await {
+                            tracing::warn!("Re-lock for lock_now failed for uid={uid}: {e}");
                         }
                     });
                 }
@@ -1164,6 +1185,18 @@ impl HeartbeatLoop {
             }
         }
         Ok(())
+    }
+
+    /// Someone is at the login screen or lock screen (#40). Online, the server is
+    /// asked how things stand now: what it last sent may be from before the user
+    /// logged out. Dropping the reply lets the caller fall back to local rules.
+    async fn ask_about_login(&mut self, check: crate::status_dbus::LoginCheck) -> Result<()> {
+        if self.db.lock().await.get_agent_mode()? != AgentMode::Online {
+            return Ok(());
+        }
+        let user = HeartbeatUser { local_uid: check.uid, active_seconds_since_last: 0, idle: true, session_count: 0 };
+        self.pending_logins.entry(check.uid).or_default().push(check.reply);
+        ws_client::send(&self.outbound_tx, MSG_HEARTBEAT, &Heartbeat { users: vec![user] }).await
     }
 
     /// Marks `uid` as locked by the agent. True if the lock flow has to be started:
@@ -1302,13 +1335,8 @@ impl HeartbeatLoop {
                         } else {
                             let db = self.db.clone();
                             tokio::spawn(async move {
-                                let session_ids = db.lock().await
-                                    .get_all_session_ids(uid)
-                                    .unwrap_or_default();
-                                if !session_ids.is_empty() {
-                                    if let Err(e) = crate::dbus::lock_sessions(&session_ids).await {
-                                        tracing::warn!("Offline re-lock failed for uid={uid}: {e}");
-                                    }
+                                if let Err(e) = relock(uid, &db).await {
+                                    tracing::warn!("Offline re-lock failed for uid={uid}: {e}");
                                 }
                             });
                         }
@@ -1317,6 +1345,7 @@ impl HeartbeatLoop {
                         tracing::warn!("uid={uid} is approaching their limit (offline mode)");
                     }
                     EnforceAction::Allow => {
+                        forget_sign_out(uid);
                         self.restart_lock.lock().expect("not poisoned").remove(&uid);
                         if self.locked_uids.lock().await.remove(&uid) {
                             let db = self.db.clone();
@@ -1809,6 +1838,31 @@ mod tests {
 
     // Extra time and Unlock both arrive as a config push followed by "allow". The
     // push must not forget the lock, or the screen is never unlocked.
+    // #40: a login check gets the server's answer as of now.
+    #[tokio::test]
+    async fn a_login_check_asks_the_server_and_gets_its_answer() {
+        let (mut hb, mut sent) = test_loop();
+        hb.db.lock().await.set_agent_mode(AgentMode::Online).unwrap();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        hb.ask_about_login(crate::status_dbus::LoginCheck { uid: 1000, reply }).await.unwrap();
+        let asked: Heartbeat = sent.try_recv().unwrap().parse_payload().unwrap();
+        assert_eq!(asked.users.len(), 1);
+        assert_eq!((asked.users[0].local_uid, asked.users[0].active_seconds_since_last), (1000, 0));
+        hb.handle_server_message(update(EnforceAction::Lock)).await.unwrap();
+        assert_eq!(answer.await.unwrap(), EnforceAction::Lock);
+        assert!(hb.pending_logins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_offline_login_check_is_left_to_the_local_rules() {
+        let (mut hb, mut sent) = test_loop();
+        hb.db.lock().await.set_agent_mode(AgentMode::Offline).unwrap();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        hb.ask_about_login(crate::status_dbus::LoginCheck { uid: 1000, reply }).await.unwrap();
+        assert!(answer.await.is_err());
+        assert!(sent.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn config_push_keeps_the_lock_so_allow_can_unlock() {
         let parent_locked = UserConfig { parent_lock: Some(common::models::ParentLock { until: None }), ..user_config(1000) };

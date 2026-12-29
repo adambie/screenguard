@@ -54,6 +54,17 @@ curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/insta
 
 SteamOS keeps `/usr/local` read-only, so the programs go to `/opt/screenguard/bin` (the same on any system where `/usr/local/bin` is read-only). That folder is not on the `PATH`: show the pairing code with `sudo /opt/screenguard/bin/screenguard-agent --show-pairing-code`. The installer also adds `/etc/atomic-update.conf.d/screenguard.conf`, so SteamOS updates keep ScreenGuard's settings.
 
+## Blocked at the login screen
+
+On a computer with the agent, the installer adds one line to the login screen and screen lock (`/etc/pam.d/`: GNOME's `gdm-password` and `gdm-fingerprint`, `sddm`, KDE's `kde` and `kde-fingerprint`, those that exist). A child with no time left, outside the allowed hours or locked by a parent can then neither log in nor unlock. GNOME and KDE's lock screen show the reason, SDDM's login screen only refuses.
+
+- It can only refuse when the agent says so. A stopped, broken or removed agent lets everyone in.
+- Autologin is left alone: the child gets in and is locked as before, and can't unlock.
+- Other login screens (LightDM, greetd, ...) work as before: locked after logging in.
+- `--uninstall` removes the lines.
+
+A child's account **without a password** can't be held by a screen lock. ScreenGuard signs it out instead (after the grace period, and after 30 seconds if the child logs straight back in), and the web UI asks you to set a password.
+
 ## Updating the server
 
 The server looks for new releases on GitHub once an hour. When there is a newer one, the web UI says so at the top of every page, and the server's version is shown under Settings.

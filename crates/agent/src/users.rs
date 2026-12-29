@@ -8,6 +8,12 @@ const SKIP_SHELLS: &[&str] = &["/usr/sbin/nologin", "/bin/nologin", "/bin/false"
 pub fn scan_local_users(min_uid: u32) -> Result<Vec<LocalUser>> {
     let content = std::fs::read_to_string("/etc/passwd")?;
     let mut users = parse_passwd(&content, min_uid);
+    // Only root can read the shadow file; elsewhere leave it unknown.
+    if let Ok(shadow) = std::fs::read_to_string("/etc/shadow") {
+        for u in &mut users {
+            u.has_password = shadow_has_password(&shadow, &u.username);
+        }
+    }
     // Only root can read the sudoers files; elsewhere (tests, dev runs) leave it unknown.
     if let Ok(groups) = std::fs::read_to_string("/etc/group") {
         let sudoers = read_sudoers();
@@ -19,6 +25,27 @@ pub fn scan_local_users(min_uid: u32) -> Result<Vec<LocalUser>> {
         }
     }
     Ok(users)
+}
+
+/// Whether `user` has a password: `None` if the shadow file doesn't list them.
+/// A locked one (`!`, `*`) counts as a password: it can't be typed by anyone.
+fn shadow_has_password(shadow: &str, user: &str) -> Option<bool> {
+    shadow.lines().find_map(|l| {
+        let mut fields = l.split(':');
+        (fields.next() == Some(user)).then(|| fields.next().is_some_and(|hash| !hash.is_empty()))
+    })
+}
+
+/// True only when we know the user with this uid has no password.
+pub fn is_passwordless(uid: u32) -> bool {
+    let (Ok(passwd), Ok(shadow)) = (std::fs::read_to_string("/etc/passwd"), std::fs::read_to_string("/etc/shadow")) else {
+        return false;
+    };
+    passwd
+        .lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .find(|f| f.len() >= 7 && f[2].parse() == Ok(uid))
+        .is_some_and(|f| shadow_has_password(&shadow, f[0]) == Some(false))
 }
 
 /// Groups whose members may administer the system on common distributions.
@@ -120,7 +147,7 @@ fn parse_passwd(content: &str, min_uid: u32) -> Vec<LocalUser> {
         users.push(LocalUser {
             local_uid: uid,
             username: username.to_string(),
-            display_name, can_admin: None
+            display_name, can_admin: None, has_password: None
         });
     }
     users
@@ -150,10 +177,10 @@ pub fn diff_users(
     let current_map: HashMap<u32, &LocalUser> =
         current.iter().map(|u| (u.local_uid, u)).collect();
 
-    // new accounts, and accounts whose admin rights changed (removed from wheel…)
+    // new accounts, and accounts whose admin rights or password changed
     let added: Vec<LocalUser> = current
         .iter()
-        .filter(|u| previous.get(&u.local_uid).is_none_or(|p| p.can_admin != u.can_admin))
+        .filter(|u| previous.get(&u.local_uid).is_none_or(|p| (p.can_admin, p.has_password) != (u.can_admin, u.has_password)))
         .cloned()
         .collect();
 
@@ -189,10 +216,27 @@ mod tests {
 
     #[test]
     fn admin_change_resends_the_user() {
-        let u = |admin| LocalUser { local_uid: 1001, username: "zuzia".into(), display_name: "Zuzia".into(), can_admin: admin };
+        let u = |admin| LocalUser { local_uid: 1001, username: "zuzia".into(), display_name: "Zuzia".into(), can_admin: admin, has_password: None };
         let prev = users_to_map(&[u(Some(true))]);
         assert_eq!(diff_users(&prev, &[u(Some(true))]).0.len(), 0);
         assert_eq!(diff_users(&prev, &[u(Some(false))]).0.len(), 1);
+    }
+
+    #[test]
+    fn reads_passwords_from_shadow() {
+        let shadow = "root:!:19000::::::\nzuzia::19000:0:99999:7:::\njacek:$y$j9T$abc:19000::::::\nsvc:*:19000::::::\n";
+        assert_eq!(shadow_has_password(shadow, "zuzia"), Some(false));
+        assert_eq!(shadow_has_password(shadow, "jacek"), Some(true));
+        assert_eq!(shadow_has_password(shadow, "svc"), Some(true));
+        assert_eq!(shadow_has_password(shadow, "nobody-here"), None);
+    }
+
+    #[test]
+    fn a_password_change_resends_the_user() {
+        let u = |pw| LocalUser { local_uid: 1001, username: "zuzia".into(), display_name: "Zuzia".into(), can_admin: None, has_password: pw };
+        let prev = users_to_map(&[u(Some(false))]);
+        assert_eq!(diff_users(&prev, &[u(Some(false))]).0.len(), 0);
+        assert_eq!(diff_users(&prev, &[u(Some(true))]).0.len(), 1);
     }
 
     #[test]

@@ -36,6 +36,62 @@ pub fn notif_lock_body(lang: &str) -> &'static str {
     }
 }
 
+/// Shown by the login screen and screen lock (#40). Keep it free of quotes and
+/// backslashes: the login script cuts it out of busctl's JSON.
+pub fn login_refused_no_time(lang: &str) -> &'static str {
+    match lang {
+        "es" => "No te queda tiempo de pantalla ahora.",
+        "fr" => "Tu n’as plus de temps d’écran pour le moment.",
+        "de" => "Gerade ist keine Bildschirmzeit mehr übrig.",
+        "pt" => "Não tens tempo de ecrã agora.",
+        "pl" => "Nie masz teraz czasu ekranu.",
+        "hu" => "Most nincs képernyőidőd.",
+        _    => "No screen time left right now.",
+    }
+}
+
+pub fn login_refused_parent_lock(lang: &str) -> &'static str {
+    match lang {
+        "es" => "Este equipo está bloqueado por tus padres.",
+        "fr" => "Tes parents ont verrouillé cet ordinateur.",
+        "de" => "Deine Eltern haben diesen Computer gesperrt.",
+        "pt" => "Os teus pais bloquearam este computador.",
+        "pl" => "Rodzice zablokowali ten komputer.",
+        "hu" => "A szüleid zárolták ezt a számítógépet.",
+        _    => "Your parents locked this computer.",
+    }
+}
+
+/// Before a user without a password is signed out (#40).
+pub fn notif_sign_out_body(lang: &str, seconds: u64) -> String {
+    if seconds < 60 {
+        return match lang {
+            "es" => format!("Tu sesión se cerrará en {seconds} segundos. Guarda ahora."),
+            "fr" => format!("Ta session sera fermée dans {seconds} secondes. Enregistre maintenant."),
+            "de" => format!("Du wirst in {seconds} Sekunden abgemeldet. Speichere jetzt."),
+            "pt" => format!("A tua sessão termina em {seconds} segundos. Guarda já."),
+            "pl" => format!("Wylogowanie za {seconds} s. Zapisz teraz pracę."),
+            "hu" => format!("{seconds} másodperc múlva kijelentkeztetünk. Mentsd el most a munkát."),
+            _    => format!("You will be signed out in {seconds} seconds. Save your work now."),
+        };
+    }
+    let minutes = seconds.div_ceil(60) as i32;
+    let mins = plural_mins(lang, minutes);
+    match lang {
+        "es" => format!("Tu sesión se cerrará en {minutes} {mins}. Guarda tu partida o tu trabajo."),
+        "fr" => format!("Ta session sera fermée dans {minutes} {mins}. Enregistre ta partie ou ton travail."),
+        "de" => format!("Du wirst in {minutes} {mins} abgemeldet. Speichere dein Spiel oder deine Arbeit."),
+        "pt" => format!("A tua sessão termina em {minutes} {mins}. Guarda o teu jogo ou trabalho."),
+        "pl" => {
+            // "za 1 minutę", not "za 1 minuta"
+            let mins = if minutes == 1 { "minutę" } else { mins };
+            format!("Wylogowanie za {minutes} {mins}. Zapisz grę lub pracę.")
+        }
+        "hu" => format!("{minutes} {mins} múlva kijelentkeztetünk. Mentsd el a játékot vagy a munkát."),
+        _    => format!("You will be signed out in {minutes} {mins}. Save your game or work."),
+    }
+}
+
 pub fn notif_warning_title(lang: &str) -> &'static str {
     match lang {
         "es" => "Tiempo de pantalla",

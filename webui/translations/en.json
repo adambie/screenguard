@@ -300,6 +300,8 @@
 
   "profile.admin_warning_title": "{account} can install software as administrator.",
   "profile.admin_warning_body": "It is in an administrator group (wheel/sudo) or has its own sudo rule, so it can install apps without asking and bypass app limits. Run on that computer (and remove any personal rule in /etc/sudoers.d):",
+  "profile.no_password_title": "{account} has no password.",
+  "profile.no_password_body": "The screen lock can't stop this account, so ScreenGuard signs it out instead and unsaved work can be lost. Set a password on that computer:",
 
   "flash.approval_on": "New apps will be blocked. Apps already used stay as they are.",
   "flash.approval_off": "New apps are no longer blocked.",

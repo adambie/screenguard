@@ -289,6 +289,8 @@
 
   "profile.admin_warning_title": "{account} kann Software als Administrator installieren.",
   "profile.admin_warning_body": "Das Konto ist in einer Administratorgruppe (wheel/sudo) oder hat eine eigene sudo-Regel und kann so ungefragt Apps installieren und App-Limits umgehen. Auf diesem Computer ausführen (und eigene Regeln in /etc/sudoers.d entfernen):",
+  "profile.no_password_title": "{account} hat kein Passwort.",
+  "profile.no_password_body": "Die Bildschirmsperre kann dieses Konto nicht aufhalten. ScreenGuard meldet es stattdessen ab, ungespeicherte Arbeit kann verloren gehen. Vergib auf diesem Computer ein Passwort:",
 
   "flash.approval_on": "Neue Apps werden gesperrt. Bereits genutzte Apps bleiben, wie sie sind.",
   "flash.approval_off": "Neue Apps werden nicht mehr gesperrt.",

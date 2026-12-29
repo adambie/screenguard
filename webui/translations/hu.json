@@ -300,6 +300,8 @@
 
   "profile.admin_warning_title": "{account} rendszergazdaként telepíthet szoftvereket.",
   "profile.admin_warning_body": "Rendszergazdai csoport (wheel/sudo) tagja, vagy saját sudo-szabálya van, így engedélykérés nélkül telepíthet alkalmazásokat, és megkerülheti az alkalmazáskorlátokat. Futtasd ezt azon a gépen (és távolítsd el a személyes szabályt az /etc/sudoers.d könyvtárból):",
+  "profile.no_password_title": "A(z) {account} fióknak nincs jelszava.",
+  "profile.no_password_body": "A képernyőzár nem tudja megállítani ezt a fiókot, ezért a ScreenGuard inkább kijelentkezteti, és a nem mentett munka elveszhet. Állíts be jelszót azon a számítógépen:",
 
   "flash.approval_on": "Az új alkalmazások tiltva lesznek. A már használt alkalmazások maradnak, ahogy vannak.",
   "flash.approval_off": "Az új alkalmazások már nincsenek tiltva.",

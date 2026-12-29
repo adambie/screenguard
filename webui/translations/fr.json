@@ -289,6 +289,8 @@
 
   "profile.admin_warning_title": "{account} peut installer des logiciels en administrateur.",
   "profile.admin_warning_body": "Le compte est dans un groupe d'administrateurs (wheel/sudo) ou a sa propre règle sudo : il peut installer des apps sans demander et contourner les limites. À exécuter sur cet ordinateur (et supprimer toute règle personnelle dans /etc/sudoers.d) :",
+  "profile.no_password_title": "{account} n’a pas de mot de passe.",
+  "profile.no_password_body": "Le verrouillage de l’écran ne peut pas arrêter ce compte : ScreenGuard le déconnecte à la place et le travail non enregistré peut être perdu. Définis un mot de passe sur cet ordinateur :",
 
   "flash.approval_on": "Les nouvelles applis seront bloquées. Les applis déjà utilisées ne changent pas.",
   "flash.approval_off": "Les nouvelles applis ne sont plus bloquées.",
