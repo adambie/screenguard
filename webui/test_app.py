@@ -182,6 +182,19 @@ def parent(client):
     return client
 
 
+def test_profile_offers_smaller_adjustment_steps_and_defaults_to_15(parent, monkeypatch):
+    today = {"limit_minutes": 60, "adjustments_minutes": 0, "used_minutes": 20, "remaining_minutes": 40}
+    replies = {
+        "/profiles/p1": {"profile": {"id": "p1", "display_name": "Alex", "language": "en"}, "agent_users": []},
+        "/profiles/p1/status": {"profile": {"today": today}},
+    }
+    monkeypatch.setattr(webui, "api", lambda method, path, **kw: FakeResponse(200, replies.get(path, {})))
+    html = parent.get("/profiles/p1").get_data(as_text=True)
+    assert 'name="adjStep" value="5">' in html
+    assert 'name="adjStep" value="10">' in html
+    assert 'name="adjStep" value="15" checked>' in html
+
+
 def test_extra_time_leaves_the_day_to_the_server_and_passes_the_hours_choice(calls, parent):
     parent.post("/profiles/p1/adjust", data={"minutes": "30", "extend_window": "0"})
     assert ("POST", "/profiles/p1/adjustments",

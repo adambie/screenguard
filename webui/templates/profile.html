@@ -159,6 +159,14 @@
             <div style="text-align:center;font-size:13px;color:var(--t2);margin-bottom:10px">
               <strong id="adjDisplay" style="color:var(--t1);font-size:15px">0</strong> {{ t('profile.min') }}
             </div>
+            <div class="btn-group d-flex mb-2" role="group"
+                 aria-label="{{ t('profile.card_adjust') }} ({{ t('profile.min') }})">
+              {% for step in [5, 10, 15] %}
+              <input type="radio" class="btn-check" id="adjStep{{ step }}" autocomplete="off"
+                     name="adjStep" value="{{ step }}"{% if step == 15 %} checked{% endif %}>
+              <label class="btn btn-sm btn-outline-secondary px-1" for="adjStep{{ step }}">{{ step }} {{ t('profile.min') }}</label>
+              {% endfor %}
+            </div>
             <div style="display:flex;align-items:center;justify-content:center;gap:5px;margin-bottom:10px;flex-wrap:wrap">
               <button type="button" id="adjDec"
                       class="btn btn-sm btn-outline-secondary"
@@ -535,6 +543,19 @@ SGDayRules.mount(document.getElementById('windowsRules'), {
   var apply   = document.getElementById('adjApply');
   if (!display) return;
 
+  var inc = document.getElementById('adjInc');
+  var dec = document.getElementById('adjDec');
+  var step;
+  function updateStep() {
+    step = Number(document.querySelector('input[name="adjStep"]:checked').value);
+    inc.textContent = '⊕ +' + step + 'm';
+    dec.textContent = '⊖ −' + step + 'm';
+  }
+  document.querySelectorAll('input[name="adjStep"]').forEach(function(input) {
+    input.addEventListener('change', updateStep);
+  });
+  updateStep();
+
   function update() {
     display.textContent = (val > 0 ? '+' : '') + val;
     display.style.color = val > 0 ? 'var(--ok)' : val < 0 ? 'var(--er)' : 'var(--t1)';
@@ -543,8 +564,8 @@ SGDayRules.mount(document.getElementById('windowsRules'), {
     apply.style.opacity = val === 0 ? '.35' : '1';
   }
 
-  document.getElementById('adjInc').addEventListener('click', function() { val += 15; update(); });
-  document.getElementById('adjDec').addEventListener('click', function() { val -= 15; update(); });
+  inc.addEventListener('click', function() { val += step; update(); });
+  dec.addEventListener('click', function() { val -= step; update(); });
   document.getElementById('adjReset').addEventListener('click', function() { val = 0; update(); });
 
   // where the allowed hours would end with this much added
