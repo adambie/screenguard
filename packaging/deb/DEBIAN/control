@@ -1,0 +1,10 @@
+Package: screenguard-installer
+Version: @VERSION@
+Section: admin
+Priority: optional
+Architecture: all
+Depends: bash, curl
+Maintainer: ScreenGuard contributors
+Description: Wrapper command for the ScreenGuard installer
+ Installs screenguard-install, which downloads and runs the latest ScreenGuard
+ install script. Supports installation, updates, reset and uninstall options.

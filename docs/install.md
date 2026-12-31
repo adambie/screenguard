@@ -15,6 +15,20 @@ For the hosted service instead of your own server, see [Cloud mode](cloud.md).
 
 ## Installer options
 
+On Debian-based systems, the `screenguard-installer` release package installs
+the `screenguard-install` command. The package does not start an interactive
+installer during `apt install`; run the command with `sudo` to install, update,
+reset or uninstall ScreenGuard. Options are passed through to the same latest
+release installer described below:
+
+```bash
+sudo screenguard-install
+sudo screenguard-install --update
+```
+
+The package is only a wrapper; installing it does not install or update
+ScreenGuard itself.
+
 ```bash
 curl -fsSL https://github.com/adambie/screenguard/releases/latest/download/install.sh | sudo bash
 ```
