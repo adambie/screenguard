@@ -2,7 +2,7 @@
 
 > The hosted service is young — its endpoint and this enrolment flow may still change. Self-hosting on your own network is unaffected.
 
-There is a hosted ScreenGuard server at **[screenguard.cc](https://screenguard.cc)** — a multi-account instance, so you can use ScreenGuard without running a server of your own. Each account is isolated: its own profiles, computers and usage history. The [mobile app](https://github.com/adambie/screenguard-mobile) signs in to the same account, so you can change a limit or lock a computer while you are out — no VPN back home, no port forwarding.
+There is a hosted ScreenGuard server at **[screenguard.cc](https://screenguard.cc)** — a multi-account instance, so you can use ScreenGuard without running a server of your own. Each account is isolated: its own profiles, computers and usage history. The [mobile app](https://github.com/adambie/screenguard-mobile) ([on F-Droid](https://f-droid.org/packages/cc.screenguard.mobile/)) signs in to the same account, so you can change a limit or lock a computer while you are out — no VPN back home, no port forwarding.
 
 The agent is the same binary as for self-hosting and sends and accepts exactly the same things ([what the agent does](how-it-works.md#what-the-agent-does-on-your-machine)); only the address it connects to changes (`wss://api.screenguard.cc/ws`).
 

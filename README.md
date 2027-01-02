@@ -4,7 +4,11 @@ Parental controls for Linux computers. Set how long and when each child may use 
 
 A small server keeps the rules; an agent on each child's computer enforces them, even while offline. Self-hosted, open source, with no data leaving your network unless you choose the hosted service.
 
-> 📱 **Android app:** manage everything from your phone with **[screenguard-mobile](https://github.com/adambie/screenguard-mobile)** — [download the latest APK](https://github.com/adambie/screenguard-mobile/releases/latest).
+> 📱 **Android app, now on F-Droid!** Manage everything from your phone with **[screenguard-mobile](https://github.com/adambie/screenguard-mobile)**.
+>
+> <a href="https://f-droid.org/packages/cc.screenguard.mobile/"><img src="https://fdroid.gitlab.io/artwork/badge/get-it-on.png" height="70" alt="Get it on F-Droid"></a>
+>
+> You can also [download the APK from GitHub](https://github.com/adambie/screenguard-mobile/releases/latest).
 >
 > ☁️ **No server at home?** Use the hosted service at **[screenguard.cc](https://screenguard.cc)** — see [Cloud mode](docs/cloud.md).
 
@@ -174,7 +178,7 @@ The agent and the protocol are both in this repository: [what the agent sends an
 - [docs/install.md](docs/install.md) — installer options, Docker, Postgres, firewall, configuration, logs, re-pairing
 - [docs/how-it-works.md](docs/how-it-works.md) — what the agent sends and accepts, locking, app recognition and limits, blocking new apps, web page blocking
 - [docs/cloud.md](docs/cloud.md) — using the hosted service
-- [screenguard-mobile](https://github.com/adambie/screenguard-mobile) — the Android app
+- [screenguard-mobile](https://github.com/adambie/screenguard-mobile) — the Android app, [on F-Droid](https://f-droid.org/packages/cc.screenguard.mobile/)
 
 ## License
 
